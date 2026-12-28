@@ -1,9 +1,15 @@
+// Local LLM 0.8.0
 import {
   waitForEvenAppBridge,
   TextContainerProperty,
   TextContainerUpgrade,
   CreateStartUpPageContainer,
+  RebuildPageContainer,
+  MenuContainerProperty,
+  MenuItemProperty,
+  StartUpPageCreateResult,
   OsEventTypeList,
+  utf8ByteLength,
 } from '@evenrealities/even_hub_sdk'
 
 // --- Settings schema ----------------------------------------------------------
@@ -44,6 +50,11 @@ const CONTENT_HEIGHT = 220
 const GAP            = 4
 const PILL_Y         = CONTENT_HEIGHT + GAP
 const PILL_HEIGHT    = 60
+
+// Glasses menu (tap, then press and hold). Item IDs must be unique and
+// non-zero: options use 1..5 in settings order, "Main menu" uses 100.
+const MENU_ID_MAIN        = 100
+const MENU_NAME_MAX_BYTES = 32
 // -----------------------------------------------------------------------------
 
 type Message  = { role: 'user' | 'assistant'; content: string }
@@ -54,11 +65,18 @@ type AppState =
   | 'response'
 
 let cfg: AppConfig | null = null
-let menuOptions: Record<string, MenuOptionConfig> = {}
+let menuOptions: Record<string, MenuOptionConfig> = {}   // by router key (voice)
+let glassesOptions: MenuOptionConfig[] = []               // in order (glasses menu)
 
 let state: AppState = 'unconfigured'
 let activeOption: MenuOptionConfig | null = null
 let conversationHistory: Message[] = []
+let savedTurns = 0   // messages already saved, so one conversation isn't saved twice
+
+// Goes up every time the app moves to a new step. Work that waits on the
+// network remembers the number it started with and stops if it has changed,
+// so a late reply can't overwrite an option the user has since picked.
+let runId = 0
 
 const pcmChunks: Uint8Array[] = []
 let silentChunkCount  = 0
@@ -76,41 +94,61 @@ let pillAnimationTimer: ReturnType<typeof setInterval> | null = null
 
 const bridge = await waitForEvenAppBridge()
 
-await bridge.createStartUpPageContainer(
+// Two stacked text containers: scrollable content on top, status pill below.
+function pageContainers(content: string): TextContainerProperty[] {
+  return [
+    new TextContainerProperty({
+      xPosition:     0,
+      yPosition:     0,
+      width:         576,
+      height:        CONTENT_HEIGHT,
+      borderWidth:   0,
+      borderColor:   0,
+      borderRadius:  0,
+      paddingLength: 6,
+      containerID:   1,
+      containerName: 'content',
+      content,
+      isEventCapture: 1,
+    }),
+    new TextContainerProperty({
+      xPosition:     8,
+      yPosition:     PILL_Y,
+      width:         560,
+      height:        PILL_HEIGHT,
+      borderWidth:   2,
+      borderColor:   12,
+      borderRadius:  10,
+      paddingLength: 6,
+      containerID:   2,
+      containerName: 'hud',
+      content:       '',
+      isEventCapture: 0,
+    }),
+  ]
+}
+
+// The menu is declared together with the page, so settings load first.
+const existingCfg = await loadConfig()
+if (existingCfg) applyOptions(existingCfg)
+
+const created = await bridge.createStartUpPageContainer(
   new CreateStartUpPageContainer({
     containerTotalNum: 2,
-    textObject: [
-      new TextContainerProperty({
-        xPosition:     0,
-        yPosition:     0,
-        width:         576,
-        height:        CONTENT_HEIGHT,
-        borderWidth:   0,
-        borderColor:   0,
-        borderRadius:  0,
-        paddingLength: 6,
-        containerID:   1,
-        containerName: 'content',
-        content:       'Loading...',
-        isEventCapture: 1,
-      }),
-      new TextContainerProperty({
-        xPosition:     8,
-        yPosition:     PILL_Y,
-        width:         560,
-        height:        PILL_HEIGHT,
-        borderWidth:   2,
-        borderColor:   12,
-        borderRadius:  10,
-        paddingLength: 6,
-        containerID:   2,
-        containerName: 'hud',
-        content:       '',
-        isEventCapture: 0,
-      }),
-    ],
+    textObject: pageContainers('Loading...'),
+    menuObject: buildGlassesMenu(),
   }),
 )
+if (created === StartUpPageCreateResult.invalid) {
+  // The menu failed validation. Show the page without it rather than nothing.
+  console.log('[menu] rejected, starting without it')
+  await bridge.createStartUpPageContainer(
+    new CreateStartUpPageContainer({
+      containerTotalNum: 2,
+      textObject: pageContainers('Loading...'),
+    }),
+  )
+}
 
 // -- Helpers ------------------------------------------------------------------
 
@@ -226,8 +264,11 @@ async function setHud(text: string): Promise<void> {
   )
 }
 
+// Gestures in the pill: ● tap, ●● double-tap, ●━ tap then hold.
 function listeningHud(): string {
-  return cfg?.manualStop ? '■ Listening  ● Stop' : '■ Listening'
+  return cfg?.manualStop
+    ? '■ Listening   ● Stop   ●━ Menu'
+    : '■ Listening   ●━ Menu'
 }
 
 // Item 3: Processing animation. Fixed-width frames keep "Processing"
@@ -263,48 +304,48 @@ function friendlyError(err: unknown): { content: string; pill: string } {
   if (/Failed to fetch|NetworkError|Load failed/i.test(msg)) {
     return {
       content: "Can't reach your server.\nCheck it's running and\non your network.",
-      pill: '✗ No connection',
+      pill: '× No connection',
     }
   }
   if (/\b401\b/.test(msg)) {
     return {
       content: 'Authentication failed.\nCheck your API key\nin settings.',
-      pill: '✗ Auth failed',
+      pill: '× Auth failed',
     }
   }
   if (/\b403\b/.test(msg)) {
     return {
       content: 'Access denied.\nCheck your API key\nand permissions.',
-      pill: '✗ Access denied',
+      pill: '× Access denied',
     }
   }
   if (/\b404\b/.test(msg)) {
     return {
       content: 'Endpoint not found.\nCheck your endpoint URLs\nin settings.',
-      pill: '✗ Not found',
+      pill: '× Not found',
     }
   }
   if (/STT 5\d\d/.test(msg)) {
     return {
       content: "Couldn't process audio.\nPlease try again.",
-      pill: '✗ Audio error',
+      pill: '× Audio error',
     }
   }
   if (/\b5\d\d\b/.test(msg)) {
     return {
       content: "The model didn't respond.\nIt may be loading —\ntry again.",
-      pill: '✗ No response',
+      pill: '× No response',
     }
   }
   if (/Parse error/i.test(msg)) {
     return {
       content: 'Got an unexpected response.\nCheck your model is\nconfigured correctly.',
-      pill: '✗ Bad response',
+      pill: '× Bad response',
     }
   }
   return {
     content: `Something went wrong.\n${msg.slice(0, 80)}`,
-    pill: '✗ Error',
+    pill: '× Error',
   }
 }
 
@@ -322,12 +363,52 @@ function resetSession(): void {
   ambientRmsBaseline = null
 }
 
-function buildMenuOptions(options: MenuOptionConfig[]): Record<string, MenuOptionConfig> {
-  const result: Record<string, MenuOptionConfig> = {}
-  for (const opt of options) {
-    if (opt.enabled && opt.key) result[opt.key.toUpperCase()] = opt
+function applyOptions(config: AppConfig): void {
+  const enabled  = (config.options ?? []).filter(o => o.enabled)
+  glassesOptions = enabled.filter(o => o.model)
+  menuOptions    = {}
+  for (const opt of enabled) {
+    if (opt.key) menuOptions[opt.key.toUpperCase()] = opt
   }
-  return result
+}
+
+// -- Glasses menu -------------------------------------------------------------
+
+// Menu name = first line of the display label, cut to the 32-byte limit.
+function menuItemName(opt: MenuOptionConfig): string {
+  const firstLine = sanitizeForDisplay(opt.label ?? '')
+    .split('\n').map(l => l.trim()).find(Boolean)
+  let name = firstLine || opt.key || opt.model
+  while (utf8ByteLength(name) > MENU_NAME_MAX_BYTES) name = name.slice(0, -1)
+  return name.trim()
+}
+
+function buildGlassesMenu(): MenuContainerProperty | undefined {
+  if (glassesOptions.length === 0) return undefined
+  return new MenuContainerProperty({
+    menuItems: [
+      ...glassesOptions.map((opt, i) =>
+        new MenuItemProperty({ itemID: i + 1, itemName: menuItemName(opt) })),
+      new MenuItemProperty({ itemID: MENU_ID_MAIN, itemName: 'Main menu' }),
+    ],
+  })
+}
+
+async function onGlassesMenuItem(itemID: number): Promise<void> {
+  console.log(`[menu] glasses menu item ${itemID}`)
+  if (itemID === MENU_ID_MAIN) {
+    saveConversation()
+    await startMenuListening()
+    return
+  }
+  const option = glassesOptions[itemID - 1]
+  if (!option) return
+  // Picking an option always starts a fresh conversation, from any screen.
+  saveConversation()
+  activeOption = option
+  conversationHistory = []
+  savedTurns = 0
+  await startQueryListening()
 }
 
 // -- Settings persistence -----------------------------------------------------
@@ -349,9 +430,10 @@ async function persistConfig(newCfg: AppConfig): Promise<void> {
 // -- App bootstrap ------------------------------------------------------------
 
 async function startApp(config: AppConfig): Promise<void> {
-  cfg         = config
-  menuOptions = buildMenuOptions(cfg.options)
-  if (Object.keys(menuOptions).length === 0) {
+  cfg = config
+  applyOptions(cfg)
+  if (Object.keys(menuOptions).length === 0 && glassesOptions.length === 0) {
+    runId++
     state = 'unconfigured'
     await setContent('No options enabled.\nConfigure in the\nEven Hub app.')
     await setHud('')
@@ -363,10 +445,19 @@ async function startApp(config: AppConfig): Promise<void> {
 
 ;(window as any).__saveSettings = async (newCfg: AppConfig): Promise<void> => {
   await persistConfig(newCfg)
-  if (state === 'menu_listening' || state === 'query_listening') {
-    await bridge.audioControl(false)
-  }
+  runId++   // drop anything still in progress under the old settings
+  if (isListening()) await bridge.audioControl(false)
   stopPillAnimation()
+  saveConversation()
+  applyOptions(newCfg)
+  // Rebuild the page so the glasses menu matches the new settings.
+  await bridge.rebuildPageContainer(
+    new RebuildPageContainer({
+      containerTotalNum: 2,
+      textObject: pageContainers('Local LLM'),
+      menuObject: buildGlassesMenu(),
+    }),
+  )
   await startApp(newCfg)
 }
 
@@ -429,7 +520,6 @@ async function startApp(config: AppConfig): Promise<void> {
   return results.join('\n')
 }
 
-const existingCfg = await loadConfig()
 if (existingCfg) {
   ;(window as any).__populateForm?.(existingCfg)
   await startApp(existingCfg)
@@ -441,23 +531,34 @@ if (existingCfg) {
 
 // -- Glasses experience -------------------------------------------------------
 
+function isListening(): boolean {
+  return state === 'menu_listening' || state === 'query_listening'
+}
+
 async function startMenuListening(): Promise<void> {
+  const run = ++runId
   stopPillAnimation()
   resetSession()
   activeOption = null
   conversationHistory = []
+  savedTurns = 0
   state = 'menu_listening'
   await setContent('Local LLM')
+  if (run !== runId) return
   await setHud(listeningHud())
+  if (run !== runId) return
   await bridge.audioControl(true)
 }
 
 async function startQueryListening(): Promise<void> {
+  const run = ++runId
   stopPillAnimation()
   resetAudio()
   state = 'query_listening'
-  await setContent(activeOption!.label)
+  await setContent(activeOption!.label || menuItemName(activeOption!))
+  if (run !== runId) return
   await setHud(listeningHud())
+  if (run !== runId) return
   await bridge.audioControl(true)
 }
 
@@ -549,7 +650,7 @@ async function saveChat(history: Message[], model: string): Promise<void> {
         : { models: [model] }),
     }
   })
-  await fetch(cfg!.chatsEndpoint, {
+  const res = await fetch(cfg!.chatsEndpoint, {
     method: 'POST',
     headers: {
       'Authorization': `Bearer ${cfg!.apiKey}`,
@@ -564,22 +665,39 @@ async function saveChat(history: Message[], model: string): Promise<void> {
       },
     }),
   })
+  if (!res.ok) throw new Error(`Save ${res.status} ${res.statusText}`)
   console.log('chat saved, turns:', history.length / 2)
 }
 
+// Saves the current conversation in the background if its option asks for it.
+// A failed save is logged and never blocks the glasses.
+function saveConversation(): void {
+  if (!activeOption?.saveChat) return
+  // Only complete question + answer pairs
+  const complete = conversationHistory.slice(0, conversationHistory.length - conversationHistory.length % 2)
+  if (complete.length === 0 || complete.length === savedTurns) return
+  savedTurns = complete.length
+  saveChat(complete, activeOption.model)
+    .catch(err => console.log('[save] failed:', err))
+}
+
 async function processMenuAudio(): Promise<void> {
-  await bridge.audioControl(false)
+  const run = runId
   state = 'menu_processing'
   startPillAnimation()
+  await bridge.audioControl(false)
+  if (run !== runId) return
   try {
     if (pcmChunks.length < MIN_CHUNKS) { await startMenuListening(); return }
     const wav        = buildWav(pcmChunks)
     const transcript = await transcribeAudio(wav)
+    if (run !== runId) return
     console.log(`[menu] transcript: "${transcript}"`)
     if (!transcript.trim()) { await startMenuListening(); return }
     const routerReply = await chatCompletion(
       [{ role: 'user', content: transcript }], cfg!.routerModel,
     )
+    if (run !== runId) return
     const key    = routerReply.trim().toUpperCase()
     console.log(`[menu] router key: "${key}"`)
     const option = menuOptions[key]
@@ -588,35 +706,43 @@ async function processMenuAudio(): Promise<void> {
       await setContent('Not recognised.\nPlease try again.')
       await setHud('')
       await new Promise(r => setTimeout(r, 2000))
+      if (run !== runId) return
       await startMenuListening()
       return
     }
     activeOption = option
     conversationHistory = []
+    savedTurns = 0
     await startQueryListening()
   } catch (err) {
+    if (run !== runId) return
     stopPillAnimation()
     const fe = friendlyError(err)
     await setContent(fe.content)
     await setHud(fe.pill)
     await new Promise(r => setTimeout(r, 2500))
+    if (run !== runId) return
     await startMenuListening()
   }
 }
 
 async function processQueryAudio(): Promise<void> {
-  await bridge.audioControl(false)
+  const run = runId
   state = 'query_processing'
   startPillAnimation()
+  await bridge.audioControl(false)
+  if (run !== runId) return
   try {
     if (pcmChunks.length < MIN_CHUNKS) { await startQueryListening(); return }
     const wav        = buildWav(pcmChunks)
     const transcript = await transcribeAudio(wav)
+    if (run !== runId) return
     console.log(`[query] transcript: "${transcript}"`)
     if (!transcript.trim()) { await startQueryListening(); return }
 
     conversationHistory.push({ role: 'user', content: transcript })
     const reply = await chatCompletion(conversationHistory, activeOption!.model)
+    if (run !== runId) return
 
     // Guard against empty replies. An empty string passed to
     // textContainerUpgrade is ignored by the firmware, leaving the stale
@@ -630,149 +756,131 @@ async function processQueryAudio(): Promise<void> {
     stopPillAnimation()
     state = 'response'
 
+    await setContent(safeReply)
     if (activeOption!.multiTurn) {
-      await setContent(safeReply)
-      await setHud('● Tap · ▲ Scroll up · ●● Exit')
+      await setHud('● Follow up   ●━ Menu   ●● Exit')
     } else {
-      if (activeOption!.saveChat && reply.trim()) await saveChat(conversationHistory, activeOption!.model)
-      await setContent(safeReply)
-      await setHud('● Tap · ●● Exit')
+      await setHud('● Start over   ●━ Menu   ●● Exit')
+      if (reply.trim()) saveConversation()
     }
   } catch (err) {
+    if (run !== runId) return
     stopPillAnimation()
     state = 'response'
+    // Drop the unanswered question so a follow-up doesn't send it again
+    if (conversationHistory.at(-1)?.role === 'user') conversationHistory.pop()
     const fe = friendlyError(err)
     await setContent(fe.content + '\n\n(Tap to start over)')
     await setHud(fe.pill)
   }
 }
 
-async function returnToMenu(): Promise<void> {
-  if (activeOption?.multiTurn && activeOption?.saveChat && conversationHistory.length > 0) {
-    await saveChat(conversationHistory, activeOption.model)
+// -- Audio --------------------------------------------------------------------
+
+async function onAudio(audioPcm: Uint8Array): Promise<void> {
+  if (!isListening()) return
+  const chunk    = new Uint8Array(audioPcm)
+  const chunkRms = rms(chunk)
+  pcmChunks.push(chunk)
+
+  if (cfg?.manualStop) return
+
+  if (ambientRmsBaseline === null) {
+    ambientRmsSumTemp += chunkRms
+    ambientRmsCountTemp++
+    if (ambientRmsCountTemp >= (cfg?.calibrationChunks ?? DEFAULT_CALIBRATION_CHUNKS)) {
+      ambientRmsBaseline = ambientRmsSumTemp / ambientRmsCountTemp
+      console.log(`[audio] baseline: ${ambientRmsBaseline.toFixed(0)}`)
+    }
+    return
   }
-  await startMenuListening()
+
+  const dynamicThreshold = ambientRmsBaseline * (cfg?.silenceMultiplier ?? DEFAULT_SILENCE_MULTIPLIER)
+
+  if (chunkRms > dynamicThreshold) {
+    speechChunkCount++
+    silentChunkCount = 0
+    if (!speechDetected && speechChunkCount >= (cfg?.minSpeechChunks ?? DEFAULT_MIN_SPEECH_CHUNKS)) {
+      speechDetected = true
+      console.log('[audio] speech confirmed')
+    }
+    return
+  }
+
+  speechChunkCount = 0
+  if (!speechDetected) return
+  silentChunkCount++
+  if (silentChunkCount >= (cfg?.silenceDuration ?? DEFAULT_SILENCE_DURATION)) {
+    console.log('[audio] end of speech detected')
+    await finishRecording()
+  }
+}
+
+async function finishRecording(): Promise<void> {
+  if (state === 'menu_listening') await processMenuAudio()
+  else if (state === 'query_listening') await processQueryAudio()
 }
 
 // -- Event routing -------------------------------------------------------------
-// Critical details:
-//   * Protobuf omits zero-value fields on the wire, so CLICK_EVENT (0)
-//     arrives as `undefined`. Always coalesce with `?? 0` before comparing.
-//   * Taps/double-taps/lifecycle come through `event.sysEvent`.
-//     Scroll gestures come through `event.textEvent`. Never mix them.
-//   * Double-tap -> `shutDownPageContainer(1)` is a root-level check: it
-//     must fire no matter which envelope the event arrives in, so users
-//     can always exit the app.
-const unsubscribe = bridge.onEvenHubEvent(async event => {
-  const sysType  = event.sysEvent?.eventType ?? null
-  const textType = event.textEvent?.eventType ?? null
+// Each event carries exactly one of: menuItemClickEvent, audioEvent, textEvent,
+// sysEvent. A tap is type 0, which the host leaves out, so a tap looks like an
+// envelope with no type. That default must only apply when the envelope is
+// there: otherwise audio, scrolls and menu picks would all count as taps.
+function eventTypeOf(envelope?: { eventType?: OsEventTypeList }): OsEventTypeList | null {
+  if (!envelope) return null
+  return envelope.eventType ?? OsEventTypeList.CLICK_EVENT
+}
 
+const unsubscribe = bridge.onEvenHubEvent(async event => {
+  if (event.menuItemClickEvent) {
+    const itemID = event.menuItemClickEvent.itemID
+    if (itemID !== undefined) await onGlassesMenuItem(itemID)
+    return
+  }
+
+  if (event.audioEvent) {
+    await onAudio(event.audioEvent.audioPcm)
+    return
+  }
+
+  const sysType  = eventTypeOf(event.sysEvent)
+  const textType = eventTypeOf(event.textEvent)
+
+  // Double-tap opens the system exit dialog from any screen. The user can still
+  // cancel there, so recording and processing carry on until a real exit.
   if (sysType === OsEventTypeList.DOUBLE_CLICK_EVENT || textType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
-    stopPillAnimation()
-    if (state === 'menu_listening' || state === 'query_listening') {
-      await bridge.audioControl(false)
-    }
-    if (activeOption?.multiTurn && activeOption?.saveChat && conversationHistory.length > 0) {
-      await saveChat(conversationHistory, activeOption.model)
-    }
-    bridge.shutDownPageContainer(1)
+    saveConversation()
+    await bridge.shutDownPageContainer(1)
     return
   }
 
   if (sysType === OsEventTypeList.SYSTEM_EXIT_EVENT || sysType === OsEventTypeList.ABNORMAL_EXIT_EVENT) {
+    runId++
     stopPillAnimation()
-    if (state === 'menu_listening' || state === 'query_listening') {
-      await bridge.audioControl(false)
-    }
-    if (activeOption?.multiTurn && activeOption?.saveChat && conversationHistory.length > 0) {
-      await saveChat(conversationHistory, activeOption.model)
-    }
+    saveConversation()
+    await bridge.audioControl(false)
     unsubscribe()
     return
   }
 
-  if (sysType === OsEventTypeList.FOREGROUND_EXIT_EVENT) {
-    if (state === 'menu_listening' || state === 'query_listening') {
-      await bridge.audioControl(false)
-    }
+  // Opening the glasses menu sends FOREGROUND_ENTER and closing it sends
+  // FOREGROUND_EXIT, so EXIT must never switch the microphone off. The system
+  // can also interrupt capture, so make sure it is on whenever we're listening.
+  if (sysType === OsEventTypeList.FOREGROUND_ENTER_EVENT || sysType === OsEventTypeList.FOREGROUND_EXIT_EVENT) {
+    if (isListening()) await bridge.audioControl(true)
     return
   }
 
-  if (sysType === OsEventTypeList.FOREGROUND_ENTER_EVENT) {
-    if (state === 'menu_listening' || state === 'query_listening') {
-      await bridge.audioControl(true)
-    }
+  // Scrolling is handled by the glasses; everything else that isn't a tap is ignored.
+  if (sysType !== OsEventTypeList.CLICK_EVENT && textType !== OsEventTypeList.CLICK_EVENT) return
+
+  if (isListening()) {
+    if (cfg?.manualStop) await finishRecording()
     return
   }
 
-  // Audio accumulation
-  if ((state === 'menu_listening' || state === 'query_listening') && event.audioEvent?.audioPcm) {
-    const chunk    = new Uint8Array(event.audioEvent.audioPcm)
-    const chunkRms = rms(chunk)
-    pcmChunks.push(chunk)
-
-    if (cfg?.manualStop) return
-
-    if (ambientRmsBaseline === null) {
-      ambientRmsSumTemp += chunkRms
-      ambientRmsCountTemp++
-      if (ambientRmsCountTemp >= (cfg?.calibrationChunks ?? DEFAULT_CALIBRATION_CHUNKS)) {
-        ambientRmsBaseline = ambientRmsSumTemp / ambientRmsCountTemp
-        console.log(`[audio] baseline: ${ambientRmsBaseline.toFixed(0)}`)
-      }
-      return
-    }
-
-    const dynamicThreshold = ambientRmsBaseline * (cfg?.silenceMultiplier ?? DEFAULT_SILENCE_MULTIPLIER)
-
-    if (chunkRms > dynamicThreshold) {
-      speechChunkCount++
-      silentChunkCount = 0
-      if (!speechDetected && speechChunkCount >= (cfg?.minSpeechChunks ?? DEFAULT_MIN_SPEECH_CHUNKS)) {
-        speechDetected = true
-        console.log('[audio] speech confirmed')
-      }
-    } else {
-      speechChunkCount = 0
-      if (speechDetected) {
-        silentChunkCount++
-        if (silentChunkCount >= (cfg?.silenceDuration ?? DEFAULT_SILENCE_DURATION)) {
-          console.log('[audio] end of speech detected')
-          if (state === 'menu_listening') await processMenuAudio()
-          else await processQueryAudio()
-        }
-      }
-    }
-    return
-  }
-
-  // Scroll-bottom does nothing — user must tap to proceed
-  if (textType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
-    return
-  }
-
-  // Scroll up: return to menu from response
-  if (state === 'response' && textType === OsEventTypeList.SCROLL_TOP_EVENT) {
-    await returnToMenu()
-    return
-  }
-
-  const isTap = (sysType ?? 0) === OsEventTypeList.CLICK_EVENT
-  if (!isTap) return
-
-  // Manual stop: tap ends recording
-  if (cfg?.manualStop && (state === 'menu_listening' || state === 'query_listening')) {
-    if (state === 'menu_listening') await processMenuAudio()
-    else await processQueryAudio()
-    return
-  }
-
-  // Response: tap navigates
   if (state === 'response') {
-    if (activeOption?.multiTurn) {
-      await startQueryListening()
-    } else {
-      await startMenuListening()
-    }
+    if (activeOption?.multiTurn) await startQueryListening()
+    else await startMenuListening()
   }
 })

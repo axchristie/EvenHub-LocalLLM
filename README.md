@@ -228,7 +228,8 @@ Launch the app from the Even Realities iPhone app. From that point, everything i
 | Speak (auto) | Menu listening starts immediately — speak a menu option |
 | Silence (~1.5s) | Recording stops automatically |
 | Single tap | Follow up (multi-turn) / return to menu (single-turn) |
-| Scroll up | Return to main menu from a response |
+| Tap, then press and hold | Open the glasses menu: pick any menu option directly, or return to the main menu |
+| Swipe up / down | Scroll through a long reply |
 | Double-tap | Exit the app |
 
 The app adapts automatically to background noise — it measures ambient sound levels at the start of each recording and sets the silence threshold relative to your environment. It works in quiet rooms and noisy environments like moving cars.
@@ -256,7 +257,7 @@ Audio → Whisper STT → transcript → chat completion → reply displayed on 
   │                         │
 Single-turn              Multi-turn
 Tap → menu            Tap → follow up
-                    Scroll up → menu
+                    Glasses menu → main menu
 ```
 
 ---
