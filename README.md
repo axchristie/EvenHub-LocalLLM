@@ -229,11 +229,23 @@ Launch the app from the Even Realities iPhone app. From that point, everything i
 | Speak (auto) | Menu listening starts immediately — speak a menu option |
 | Silence (~1.5s) | Recording stops automatically |
 | Single tap | Follow up (multi-turn) / return to menu (single-turn) |
-| Tap, then press and hold | Open the glasses menu: pick any menu option directly, or return to the main menu |
-| Swipe down / up | Next / previous page of a reply |
-| Double-tap | Exit the app |
+| Tap, then press and hold | Open the glasses menu: pick any menu option directly, open your saved chats, or return to the main menu |
+| Swipe down / up | Next / previous page of a reply or saved chat |
+| Double-tap | Exit the app, or go back one level inside Chats |
 
 The app adapts automatically to background noise — it measures ambient sound levels at the start of each recording and sets the silence threshold relative to your environment. It works in quiet rooms and noisy environments like moving cars.
+
+### Reading saved chats
+
+Pick **Chats** in the glasses menu to browse the chats saved in open-webui, including those started in the browser.
+
+- The list follows open-webui's sidebar: chats that aren't in a folder come first, newest at the top, and sorted chats are inside their folders. **Older chats** and **Pinned** appear when there are any.
+- Swipe to move through the list and tap to open. To go up a level, double-tap or choose **Back** at the bottom of a list.
+- A chat opens on its latest reply. Page numbers count through the whole chat, so `80/85` means there are 79 pages above: swipe up to read them.
+- Pages with a **Your question** line across the top are yours. Pages without it are the model's.
+- Images and attached files appear only as a marker, such as `[Image]`.
+
+Chats are read-only on the glasses for now. No extra settings are needed: the app uses the server address from your **Chats Endpoint**.
 
 ---
 
@@ -277,6 +289,9 @@ The app retries once automatically. If it persists, the audio recording may be t
 **Recording never stops (especially in a car)**
 The silence detector is adaptive but has limits in very loud environments. Increase `SILENCE_MULTIPLIER` in `main.ts` (default `2.5`) or increase `SILENCE_DURATION_CHUNKS` (default `15`) if it is cutting off too early.
 
+**Chats shows an error, or folders are missing**
+Chats uses the server in your **Chats Endpoint**, so check that address first. If your open-webui limits which endpoints API keys can use, it also needs to allow `/api/v1/chats` and `/api/v1/folders`. Folders are left out of the list if they are switched off in open-webui.
+
 **"Load failed" or network errors in the simulator**
 CORS. The simulator runs in a browser WebView subject to CORS restrictions. Add a Vite dev proxy in `vite.config.ts` pointing to your open-webui host. This is not needed on real hardware.
 
@@ -290,6 +305,7 @@ Ensure the Even Realities iPhone app has background app refresh enabled in iOS S
 ```
 ├── src/
 │   ├── main.ts          # App logic — glasses display, audio pipeline, routing
+│   ├── chats.ts         # Reads saved chats and folders from open-webui
 │   └── text.ts          # Turns replies into pages that fit the glasses
 ├── index.html           # Settings UI rendered in the Even Realities iPhone app
 ├── app.json             # Even Hub manifest

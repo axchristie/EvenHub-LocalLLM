@@ -1,16 +1,22 @@
-// Local LLM 0.8.3
+// Local LLM 0.9.0
 import {
   waitForEvenAppBridge,
   TextContainerProperty,
   TextContainerUpgrade,
   CreateStartUpPageContainer,
   RebuildPageContainer,
+  ListContainerProperty,
+  ListItemContainerProperty,
   MenuContainerProperty,
   MenuItemProperty,
   OsEventTypeList,
   utf8ByteLength,
 } from '@evenrealities/even_hub_sdk'
-import { cleanReply, formatReply, displayText, paginate } from './text'
+import { cleanReply, formatReply, displayText, paginate, questionPages, listLabel } from './text'
+import {
+  serverBase, recentChats, pinnedChats, folderChats, fetchFolders, fetchChat,
+  type ChatServer, type ChatSource, type ChatFolder, type ChatMessage,
+} from './chats'
 
 // --- Settings schema ----------------------------------------------------------
 interface MenuOptionConfig {
@@ -60,9 +66,16 @@ const PAGE_BOX = {
 const SWIPE_REPEAT_MS = 300
 
 // Glasses menu (tap, then press and hold). Item IDs must be unique and
-// non-zero: options use 1..5 in settings order, "Main menu" uses 100.
+// non-zero: options use 1..5 in settings order, "Main menu" and "Chats" 100+.
 const MENU_ID_MAIN        = 100
+const MENU_ID_CHATS       = 101
 const MENU_NAME_MAX_BYTES = 32
+
+// Chats list. Five rows show at once, so only the newest five chats sit above
+// the folders; the rest are under "Older chats".
+const LIST_MAX_ROWS = 20    // the glasses' limit
+const LIST_NEWEST   = 5
+const LIST_WIDTH    = 540   // widest title that stays on one row
 // -----------------------------------------------------------------------------
 
 type Message  = { role: 'user' | 'assistant'; content: string }
@@ -71,10 +84,13 @@ type AppState =
   | 'menu_listening' | 'menu_processing'
   | 'query_listening' | 'query_processing'
   | 'response'
+  | 'chats_loading' | 'chats_list' | 'chats_reading' | 'chats_error'
 
 let cfg: AppConfig | null = null
 let menuOptions: Record<string, MenuOptionConfig> = {}   // by router key (voice)
 let glassesOptions: MenuOptionConfig[] = []               // in order (glasses menu)
+
+let chatServer: ChatServer | null = null                  // where saved chats are read from
 
 let state: AppState = 'unconfigured'
 let activeOption: MenuOptionConfig | null = null
@@ -102,7 +118,10 @@ let pillAnimationTimer: ReturnType<typeof setInterval> | null = null
 
 const bridge = await waitForEvenAppBridge()
 
-// Two stacked text containers: one page of content on top, status pill below.
+// Two layouts share the screen: a page of text or a list, with the status pill
+// below. Switching between them needs a rebuild.
+let layout: 'text' | 'list' = 'text'
+
 function pageContainers(content: string): TextContainerProperty[] {
   return [
     new TextContainerProperty({
@@ -119,34 +138,89 @@ function pageContainers(content: string): TextContainerProperty[] {
       content,
       isEventCapture: 1,
     }),
-    new TextContainerProperty({
-      xPosition:     8,
-      yPosition:     PILL_Y,
-      width:         560,
-      height:        PILL_HEIGHT,
-      borderWidth:   2,
-      borderColor:   12,
-      borderRadius:  10,
-      paddingLength: 6,
-      containerID:   2,
-      containerName: 'hud',
-      content:       '',
-      isEventCapture: 0,
-    }),
+    pillContainer(''),
   ]
+}
+
+function pillContainer(content: string): TextContainerProperty {
+  return new TextContainerProperty({
+    xPosition:     8,
+    yPosition:     PILL_Y,
+    width:         560,
+    height:        PILL_HEIGHT,
+    borderWidth:   2,
+    borderColor:   12,
+    borderRadius:  10,
+    paddingLength: 6,
+    containerID:   2,
+    containerName: 'hud',
+    content,
+    isEventCapture: 0,
+  })
+}
+
+function listContainer(rows: string[]): ListContainerProperty {
+  return new ListContainerProperty({
+    xPosition:     0,
+    yPosition:     0,
+    width:         CONTENT_WIDTH,
+    height:        CONTENT_HEIGHT,
+    borderWidth:   0,
+    borderColor:   0,
+    borderRadius:  0,
+    paddingLength: CONTENT_PADDING,
+    containerID:   3,
+    containerName: 'list',
+    isEventCapture: 1,
+    itemContainer: new ListItemContainerProperty({
+      itemCount: rows.length,
+      itemWidth: 0,
+      isItemSelectBorderEn: 1,
+      itemName:  rows,
+    }),
+  })
+}
+
+// Screen updates go out one at a time, in order, so fast gestures can't overlap.
+let screenQueue: Promise<unknown> = Promise.resolve()
+function onScreen<T>(update: () => Promise<T>): Promise<T> {
+  const result = screenQueue.then(update)
+  screenQueue = result.catch(err => console.log('[display] update failed:', err))
+  return result
 }
 
 // Draws the page again with the current glasses menu. The menu is replaced as a
 // whole, so every rebuild has to include it.
 async function rebuildPage(content: string): Promise<boolean> {
-  const ok = await bridge.rebuildPageContainer(
+  const before = layout
+  layout = 'text'
+  const ok = await onScreen(() => bridge.rebuildPageContainer(
     new RebuildPageContainer({
       containerTotalNum: 2,
       textObject: pageContainers(content),
       menuObject: buildGlassesMenu(),
     }),
-  )
+  ))
+  if (!ok) layout = before
   reportMenu(ok ? 'accepted' : 'rejected')
+  return ok
+}
+
+async function rebuildList(rows: string[], pill: string): Promise<boolean> {
+  const before = layout
+  layout = 'list'
+  const ok = await onScreen(() => bridge.rebuildPageContainer(
+    new RebuildPageContainer({
+      containerTotalNum: 2,
+      listObject: [listContainer(rows)],
+      textObject: [pillContainer(pill)],
+      menuObject: buildGlassesMenu(),
+    }),
+  ))
+  if (!ok) {
+    layout = before
+    console.log(`[display] list rejected, ${rows.length} rows`)
+  }
   return ok
 }
 
@@ -214,28 +288,30 @@ function buildWav(chunks: Uint8Array[]): Blob {
   return new Blob([header, pcm], { type: 'audio/wav' })
 }
 
-// Text updates go out one at a time, in order, so fast swipes can't overlap.
-let writes: Promise<unknown> = Promise.resolve()
 function writeText(containerID: number, containerName: string, content: string): Promise<void> {
-  const write = writes.then(async () => {
+  return onScreen(async () => {
     const ok = await bridge.textContainerUpgrade(
       new TextContainerUpgrade({ containerID, containerName, content }),
     )
     if (!ok) console.log(`[display] ${containerName} update rejected, ${content.length} characters`)
   })
-  writes = write.catch(err => console.log('[display] update failed:', err))
-  return write
+}
+
+// Shows one ready-made page of text, replacing the list if one is on screen.
+async function writePage(page: string): Promise<void> {
+  if (layout === 'list') await rebuildPage(page)
+  else await writeText(1, 'content', page)
 }
 
 function setContent(text: string): Promise<void> {
-  return writeText(1, 'content', paginate(displayText(text), PAGE_BOX)[0] ?? ' ')
+  return writePage(paginate(displayText(text), PAGE_BOX)[0] ?? ' ')
 }
 
 function setHud(text: string): Promise<void> {
   return writeText(2, 'hud', text)
 }
 
-// -- Reply pages --------------------------------------------------------------
+// -- Pages (replies and saved chats) ------------------------------------------
 
 let pages: string[] = []
 let currentPage   = 0
@@ -244,6 +320,7 @@ let lastSwipeStep = 0
 
 function responseHud(): string {
   const counter = pages.length > 1 ? `${currentPage + 1}/${pages.length}   ` : ''
+  if (state === 'chats_reading') return `${counter}●━ Menu   ●● Back`
   const tap     = activeOption?.multiTurn ? 'Follow up' : 'Start over'
   return `${counter}● ${tap}   ●━ Menu   ●● Exit`
 }
@@ -252,7 +329,11 @@ async function showReply(reply: string): Promise<void> {
   pages = paginate(displayText(formatReply(reply)), PAGE_BOX)
   if (pages.length === 0) pages = ['No readable response.']
   currentPage = 0
-  await Promise.all([writeText(1, 'content', pages[0]), setHud(responseHud())])
+  await showPage()
+}
+
+async function showPage(): Promise<void> {
+  await Promise.all([writePage(pages[currentPage]), setHud(responseHud())])
 }
 
 // step: 1 = next page, -1 = previous page
@@ -266,7 +347,7 @@ async function turnPage(step: number): Promise<void> {
   const target = currentPage + step
   if (target < 0 || target >= pages.length) return
   currentPage = target
-  await Promise.all([writeText(1, 'content', pages[target]), setHud(responseHud())])
+  await showPage()
 }
 
 // Gestures in the pill: ● tap, ●● double-tap, ●━ tap then hold.
@@ -278,19 +359,15 @@ function listeningHud(): string {
 
 // Item 3: Processing animation. Fixed-width frames keep "Processing"
 // anchored while only the trailing markers change — no horizontal jitter.
-const PILL_FRAMES = [
-  'Processing ▶  ',
-  'Processing ▶▶ ',
-  'Processing ▶▶▶',
-]
-function startPillAnimation(): void {
+const PILL_FRAMES = ['▶  ', '▶▶ ', '▶▶▶']
+function startPillAnimation(label = 'Processing'): void {
   stopPillAnimation()
   let i = 0
   // Show first frame immediately, then cycle
-  void setHud(PILL_FRAMES[0])
+  void setHud(`${label} ${PILL_FRAMES[0]}`)
   pillAnimationTimer = setInterval(() => {
     i = (i + 1) % PILL_FRAMES.length
-    void setHud(PILL_FRAMES[i])
+    void setHud(`${label} ${PILL_FRAMES[i]}`)
   }, 400)
 }
 function stopPillAnimation(): void {
@@ -372,6 +449,8 @@ function applyOptions(config: AppConfig): void {
   const enabled  = (config.options ?? []).filter(o => o.enabled)
   glassesOptions = enabled.filter(o => o.model)
   menuOptions    = {}
+  const base     = serverBase(config.chatsEndpoint, config.chatEndpoint)
+  chatServer     = base ? { base, apiKey: config.apiKey } : null
   for (const opt of enabled) {
     if (opt.key) menuOptions[opt.key.toUpperCase()] = opt
   }
@@ -392,6 +471,7 @@ function buildGlassesMenu(): MenuContainerProperty | undefined {
     menuItems: [
       ...glassesOptions.map((opt, i) =>
         new MenuItemProperty({ itemID: i + 1, itemName: menuItemName(opt) })),
+      ...(chatServer ? [new MenuItemProperty({ itemID: MENU_ID_CHATS, itemName: 'Chats' })] : []),
       new MenuItemProperty({ itemID: MENU_ID_MAIN, itemName: 'Main menu' }),
     ],
   })
@@ -402,6 +482,11 @@ async function onGlassesMenuItem(itemID: number): Promise<void> {
   if (itemID === MENU_ID_MAIN) {
     saveConversation()
     await startMenuListening()
+    return
+  }
+  if (itemID === MENU_ID_CHATS) {
+    saveConversation()
+    await startChats()
     return
   }
   const option = glassesOptions[itemID - 1]
@@ -759,6 +844,229 @@ async function processQueryAudio(): Promise<void> {
   }
 }
 
+// -- Saved chats --------------------------------------------------------------
+// Browse and read only. chatViews holds the lists the user came through, newest
+// last, so going back never needs the network.
+
+interface ListRow { label: string; open?: () => Promise<void> }
+
+let chatViews: ListRow[][] = []
+let chatFolders: ChatFolder[] = []
+let retryChats: (() => Promise<void>) | null = null
+
+const LIST_HUD        = '● Open   ●━ Menu   ●● Back'
+const CHATS_ERROR_HUD = '● Try again   ●━ Menu   ●● Back'
+
+async function startChats(): Promise<void> {
+  const wasListening = isListening()
+  const run = ++runId
+  stopPillAnimation()
+  resetSession()
+  activeOption = null
+  conversationHistory = []
+  savedTurns  = 0
+  chatViews   = []
+  chatFolders = []
+  state = 'chats_loading'
+  if (wasListening) await bridge.audioControl(false)
+  if (run !== runId) return
+  await setContent('Chats')
+  if (run !== runId) return
+  await openList(async () => {
+    const server = chatServer!
+    const recent = recentChats(server)
+    const pinned = pinnedChats(server)
+    // Folders can be switched off in open-webui, or off limits to an API key.
+    // Carry on without them then, but report any other failure as usual.
+    const optional = (err: unknown) => {
+      if (!/\b40[134]\b/.test(String(err))) throw err
+      console.log('[chats] skipped:', String(err))
+    }
+    const [, , folders] = await Promise.all([
+      recent.load(LIST_NEWEST + 1),
+      pinned.load(1).catch(optional),
+      fetchFolders(server).catch(optional),
+    ])
+    chatFolders = folders ?? []
+    return listRows(recent, null, pinned)
+  })
+}
+
+// Loads a list and shows it. While it loads, whatever is on screen stays there.
+async function openList(load: () => Promise<ListRow[]>): Promise<void> {
+  await loadChats(() => openList(load), async isCurrent => {
+    const rows = await load()
+    if (!isCurrent()) return
+    chatViews.push(rows)
+    await showList()
+  })
+}
+
+async function openChat(id: string): Promise<void> {
+  await loadChats(() => openChat(id), async isCurrent => {
+    const messages = await fetchChat(chatServer!, id)
+    if (!isCurrent()) return
+    showChat(messages)
+    await showPage()
+  })
+}
+
+// Runs one loading step, with the pill animation and the error screen.
+async function loadChats(
+  retry: () => Promise<void>,
+  work: (isCurrent: () => boolean) => Promise<void>,
+): Promise<void> {
+  const run = ++runId
+  state = 'chats_loading'
+  startPillAnimation('Loading')
+  try {
+    await work(() => run === runId)
+  } catch (err) {
+    if (run !== runId) return
+    stopPillAnimation()
+    state = 'chats_error'
+    retryChats = retry
+    await setContent(chatsError(err))
+    if (run !== runId) return
+    await setHud(CHATS_ERROR_HUD)
+  }
+}
+
+function chatsError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err)
+  if (/\b401\b/.test(msg) && chatViews.length > 0) {
+    // The list loaded with the same key, so it's this one chat that is missing
+    console.log('[error]', msg)
+    return "Couldn't open this chat.\nIt may have been deleted."
+  }
+  if (/\b404\b|parse error/i.test(msg)) {
+    console.log('[error]', msg)
+    return "Couldn't read your chats.\nCheck the Chats Endpoint\nin settings."
+  }
+  if (/\b5\d\d\b/.test(msg)) {
+    console.log('[error]', msg)
+    return 'open-webui had a problem.\nPlease try again.'
+  }
+  return friendlyError(err).content
+}
+
+// Newest chats first, then pinned chats and folders, then Back.
+async function listRows(
+  source: ChatSource, folderId: string | null, pinned?: ChatSource,
+): Promise<ListRow[]> {
+  const folders = chatFolders.filter(f => f.parentId === folderId)
+  const below: ListRow[] = []
+  if (pinned && pinned.chats.length > 0) {
+    below.push({ label: 'Pinned', open: () => openChatRows(pinned, 0) })
+  }
+  const room = LIST_MAX_ROWS - LIST_NEWEST - 2 - below.length   // 2: Older chats, Back
+  below.push(...folderRows(folders, room))
+
+  // With nothing below the chats, there is no reason to stop at the newest few
+  const rows = [
+    ...await chatRows(source, 0, below.length > 0 ? LIST_NEWEST : LIST_MAX_ROWS - 2),
+    ...below,
+  ]
+  if (rows.length === 0) rows.push({ label: 'No chats here' })
+  return [...rows, backRow()]
+}
+
+async function chatRows(source: ChatSource, from: number, count: number): Promise<ListRow[]> {
+  await source.load(from + count + 1)
+  const rows: ListRow[] = source.chats.slice(from, from + count).map(chat => ({
+    label: listLabel(chat.title, LIST_WIDTH) || 'Untitled chat',
+    open:  () => openChat(chat.id),
+  }))
+  if (source.chats.length > from + count) {
+    rows.push({ label: 'Older chats', open: () => openChatRows(source, from + count) })
+  }
+  return rows
+}
+
+function openChatRows(source: ChatSource, from: number): Promise<void> {
+  return openList(async () => [...await chatRows(source, from, LIST_MAX_ROWS - 2), backRow()])
+}
+
+function folderRows(folders: ChatFolder[], room: number): ListRow[] {
+  const shown = folders.length <= room ? folders : folders.slice(0, room - 1)
+  const rows: ListRow[] = shown.map(folder => ({
+    label: listLabel(`Folder: ${folder.name}`, LIST_WIDTH),
+    open:  () => openFolder(folder.id),
+  }))
+  if (shown.length < folders.length) {
+    const rest = folders.slice(shown.length)
+    rows.push({
+      label: 'More folders',
+      open:  () => openList(async () => [...folderRows(rest, LIST_MAX_ROWS - 1), backRow()]),
+    })
+  }
+  return rows
+}
+
+function openFolder(id: string): Promise<void> {
+  return openList(() => listRows(folderChats(chatServer!, id), id))
+}
+
+const backRow = (): ListRow => ({ label: 'Back', open: chatsBack })
+
+async function showList(): Promise<void> {
+  stopPillAnimation()
+  state = 'chats_list'
+  const run = runId
+  const ok  = await rebuildList(chatViews.at(-1)!.map(row => row.label), LIST_HUD)
+  if (ok || run !== runId) return
+  state = 'chats_error'
+  retryChats = showList
+  await setContent("Couldn't show this list.")
+  await setHud(CHATS_ERROR_HUD)
+}
+
+async function onListTap(index: number): Promise<void> {
+  if (state !== 'chats_list') return
+  await chatViews.at(-1)?.[index]?.open?.()
+}
+
+// Up one level: chat to list, folder to the list above it, top list to the main menu.
+async function chatsBack(): Promise<void> {
+  runId++
+  stopPillAnimation()
+  if (state === 'chats_list') chatViews.pop()
+  if (chatViews.length === 0) {
+    await startMenuListening()
+  } else if (state === 'chats_loading' && layout === 'list') {
+    state = 'chats_list'   // the list is still on screen
+    await setHud(LIST_HUD)
+  } else {
+    await showList()
+  }
+}
+
+// Page numbers count through the whole chat. It opens on the latest reply, so
+// "80/85" shows there is more above.
+function showChat(messages: ChatMessage[]): void {
+  stopPillAnimation()
+  pages       = []
+  currentPage = 0
+  for (const message of messages) {
+    if (message.role === 'assistant' || message === messages.at(-1)) currentPage = pages.length
+    pages.push(...messagePages(message))
+  }
+  if (pages.length === 0) pages = ['This chat is empty.']
+  currentPage = Math.min(currentPage, pages.length - 1)
+  state = 'chats_reading'
+}
+
+function messagePages(message: ChatMessage): string[] {
+  const text = displayText(message.role === 'user' ? message.text : formatReply(message.text))
+  const shown = text.trim() ? text : '[Nothing the glasses can show]'   // e.g. only emoji
+  return message.role === 'user' ? questionPages(shown, PAGE_BOX) : paginate(shown, PAGE_BOX)
+}
+
+function inChats(): boolean {
+  return state === 'chats_loading' || state === 'chats_list'
+      || state === 'chats_reading' || state === 'chats_error'
+}
+
 // -- Audio --------------------------------------------------------------------
 
 async function onAudio(audioPcm: Uint8Array): Promise<void> {
@@ -806,8 +1114,8 @@ async function finishRecording(): Promise<void> {
 }
 
 // -- Event routing -------------------------------------------------------------
-// Each event carries exactly one of: menuItemClickEvent, audioEvent, textEvent,
-// sysEvent. A tap is type 0, which the host leaves out, so a tap looks like an
+// Each event carries exactly one of: menuItemClickEvent, audioEvent, listEvent,
+// textEvent, sysEvent. A tap is type 0, which the host leaves out, so a tap looks like an
 // envelope with no type. That default must only apply when the envelope is
 // there: otherwise audio, scrolls and menu picks would all count as taps.
 function eventTypeOf(envelope?: { eventType?: OsEventTypeList }): OsEventTypeList | null {
@@ -829,10 +1137,13 @@ const unsubscribe = bridge.onEvenHubEvent(async event => {
 
   const sysType  = eventTypeOf(event.sysEvent)
   const textType = eventTypeOf(event.textEvent)
+  const listType = eventTypeOf(event.listEvent)
 
-  // Double-tap opens the system exit dialog from any screen. The user can still
-  // cancel there, so recording and processing carry on until a real exit.
-  if (sysType === OsEventTypeList.DOUBLE_CLICK_EVENT || textType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+  // Double-tap goes back inside Chats. Everywhere else it opens the system exit
+  // dialog. The user can still cancel there, so recording and processing carry
+  // on until a real exit.
+  if ([sysType, textType, listType].includes(OsEventTypeList.DOUBLE_CLICK_EVENT)) {
+    if (inChats()) { await chatsBack(); return }
     saveConversation()
     await bridge.shutDownPageContainer(1)
     return
@@ -855,9 +1166,15 @@ const unsubscribe = bridge.onEvenHubEvent(async event => {
     return
   }
 
+  // The glasses scroll lists themselves and leave the index out for the first row.
+  if (event.listEvent) {
+    if (listType === OsEventTypeList.CLICK_EVENT) await onListTap(event.listEvent.currentSelectItemIndex ?? 0)
+    return
+  }
+
   // Each page fits the screen, so every swipe arrives as reaching the top or bottom.
   if (textType === OsEventTypeList.SCROLL_TOP_EVENT || textType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
-    if (state === 'response') await turnPage(textType === OsEventTypeList.SCROLL_BOTTOM_EVENT ? 1 : -1)
+    if (state === 'response' || state === 'chats_reading') await turnPage(textType === OsEventTypeList.SCROLL_BOTTOM_EVENT ? 1 : -1)
     return
   }
 
@@ -866,6 +1183,11 @@ const unsubscribe = bridge.onEvenHubEvent(async event => {
 
   if (isListening()) {
     if (cfg?.manualStop) await finishRecording()
+    return
+  }
+
+  if (state === 'chats_error') {
+    await retryChats?.()
     return
   }
 

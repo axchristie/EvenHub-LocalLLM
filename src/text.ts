@@ -3,17 +3,20 @@
 //   formatReply()  turns markdown into plain text
 //   displayText()  replaces characters the glasses' font doesn't have
 //   paginate()     splits the result into pages that fit without scrolling
-import { getAdvW, measureTextWrap } from '@evenrealities/pretext'
+//   questionPages() does the same for a question in a saved chat, under a header
+//   listLabel()    shortens a title to fit one row of a list
+import { getAdvW, getTextWidth, measureTextWrap, pxTruncate } from '@evenrealities/pretext'
 
 const LINE_HEIGHT    = 27    // fixed by the glasses
 const MAX_PAGE_BYTES = 900   // stays under the glasses' limit for one text update
+const MAX_ROW_BYTES  = 64    // the glasses' limit for one row of a list
 const HEADING        = '\u0001'   // marks heading lines until pages are built
 
 // -- Cleaning -----------------------------------------------------------------
 
 export function cleanReply(reply: string): string {
   return reply
-    .replace(/<details[^>]*type="reasoning"[^>]*>[\s\S]*?<\/details>/gi, '')
+    .replace(/<details[^>]*type="(?:reasoning|tool_calls|code_interpreter)"[^>]*>[\s\S]*?<\/details>/gi, '')
     .replace(/<(think|thinking)>[\s\S]*?<\/\1>/gi, '')
     // Some models send only the closing tag: everything before it is thinking
     .replace(/^[\s\S]*<\/(think|thinking)>/i, '')
@@ -150,7 +153,7 @@ function splitToFit(text: string, width: number, maxLines: number, maxBytes: num
     const part = chars.slice(0, n).join('').trimEnd()
     return byteLength(part) <= maxBytes && countLines(part, width) <= maxLines
   }
-  let lo = 1, hi = chars.length
+  let lo = 1, hi = Math.min(chars.length, Math.max(1, maxBytes))   // every character is a byte or more
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2)
     if (fits(mid)) lo = mid
@@ -208,4 +211,53 @@ export function paginate(text: string, box: { width: number; height: number }): 
   }
   flush()
   return pages
+}
+
+// -- Saved chats --------------------------------------------------------------
+
+const QUESTION_TITLE  = 'Your question '
+const QUESTION_INDENT = '   '
+
+// A question's pages all start with the same header row: the title, then a line
+// out to the right edge. The text below is slightly indented.
+export function questionPages(text: string, box: { width: number; height: number }): string[] {
+  const width = box.width - 6
+  let header  = QUESTION_TITLE
+  while (getTextWidth(header + '━') <= width) header += '━'
+
+  const perPage = Math.max(1, Math.floor(box.height / LINE_HEIGHT) - 1)
+  const lines   = wrapLines(text.replaceAll(HEADING, ''), width - getTextWidth(QUESTION_INDENT))
+  const pages: string[] = []
+  for (let i = 0; i < lines.length;) {
+    if (!lines[i]) { i++; continue }   // no blank line at the top of a page
+    const page = lines.slice(i, i + perPage)
+    i += perPage
+    pages.push([header, ...page.map(l => l && QUESTION_INDENT + l)].join('\n').trimEnd())
+  }
+  return pages
+}
+
+// Splits text into lines that each fit the width
+function wrapLines(text: string, width: number): string[] {
+  const lines: string[] = []
+  for (const paragraph of text.split('\n')) {
+    let rest = paragraph.trimEnd()
+    if (!rest) { lines.push(''); continue }
+    while (rest) {
+      // A line is far shorter than this, so there's no need to measure it all
+      const [line, after] = splitToFit(rest.slice(0, 400), width, 1, 300)
+      lines.push(line)
+      rest = (after + rest.slice(400)).trimStart()
+    }
+  }
+  return lines
+}
+
+export function listLabel(text: string, width: number): string {
+  const line = displayText(text).replaceAll(HEADING, '').replace(/\s+/g, ' ').trim()
+  let label  = pxTruncate(line, width)
+  if (byteLength(label) <= MAX_ROW_BYTES) return label
+  label = label.replace(/\.\.\.$/, '')
+  while (byteLength(label) > MAX_ROW_BYTES - 3) label = [...label].slice(0, -1).join('')
+  return label.trimEnd() + '...'
 }
