@@ -254,7 +254,8 @@
 
 <div id="running-panel">
   <h1>Local LLM</h1>
-  <p>App is running on your glasses.<br/>Use your G2s to interact.</p>
+  <p>App is running on your glasses.<br/>Speak a menu option, or tap then press and hold to pick one from the menu.</p>
+  <p id="menu-status"></p>
   <span class="edit-link" onclick="showSettings()">⚙ Edit Settings</span>
 </div>
 
@@ -311,7 +312,13 @@
         <div class="field">
           <label>Router Key (must match router model output exactly)</label>
           <input type="text" id="opt_key_${i}" placeholder="MENU_OPTION_${i + 1}"
-                 autocorrect="off" autocapitalize="characters" />
+                 autocorrect="off" autocapitalize="characters"
+                 oninput="updateMenuNameHint(${i})" />
+        </div>
+        <div class="field">
+          <label>Menu Name (shown in the glasses menu, up to 20 characters)</label>
+          <input type="text" id="opt_menuname_${i}" maxlength="20" autocorrect="off" />
+          <p class="hint">Leave blank to use the router key.</p>
         </div>
         <div class="field">
           <label>Display Label (shown on glasses)</label>
@@ -334,12 +341,20 @@
       </div>`
   }
 
+  // A blank menu name shows (and uses) the router key
+  function updateMenuNameHint(i) {
+    document.getElementById(`opt_menuname_${i}`).placeholder =
+      document.getElementById(`opt_key_${i}`).value.trim().toUpperCase() || `MENU_OPTION_${i + 1}`
+  }
+  for (let i = 0; i < 5; i++) updateMenuNameHint(i)
+
   function getFormValues() {
     const options = []
     for (let i = 0; i < 5; i++) {
       options.push({
         enabled:   document.getElementById(`opt_enabled_${i}`).checked,
         key:       document.getElementById(`opt_key_${i}`).value.trim().toUpperCase(),
+        menuName:  document.getElementById(`opt_menuname_${i}`).value.trim(),
         label:     document.getElementById(`opt_label_${i}`).value,
         model:     document.getElementById(`opt_model_${i}`).value.trim(),
         multiTurn: document.getElementById(`opt_multiturn_${i}`).checked,
@@ -393,6 +408,8 @@
       const o = opts[i] || {}
       document.getElementById(`opt_enabled_${i}`).checked   = o.enabled   || false
       document.getElementById(`opt_key_${i}`).value         = o.key       || `MENU_OPTION_${i + 1}`
+      document.getElementById(`opt_menuname_${i}`).value    = o.menuName  || ''
+      updateMenuNameHint(i)
       document.getElementById(`opt_label_${i}`).value       = o.label     || ''
       document.getElementById(`opt_model_${i}`).value       = o.model     || ''
       document.getElementById(`opt_multiturn_${i}`).checked = o.multiTurn || false
@@ -455,6 +472,9 @@
     }
   }
 
+  window.__showMenuStatus = (text) => {
+    document.getElementById('menu-status').textContent = text
+  }
   window.__populateForm = populateForm
   window.__showSettings = showSettings
   window.__showRunning  = showRunning

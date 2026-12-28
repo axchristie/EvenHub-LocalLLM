@@ -208,6 +208,7 @@ Each option has the following fields:
 |---|---|
 | **Enabled** | Toggle the option on or off |
 | **Router Key** | The exact keyword your router model returns (e.g. `VOICE_ASSISTANT`) — must match your system prompt exactly |
+| **Menu Name** | Name shown in the glasses menu, up to 20 characters. Leave blank to use the router key |
 | **Display Label** | Text shown on the glasses when this option is selected (e.g. `Voice Assistant\nSpeak your query.`) |
 | **Model** | The open-webui model ID to use for queries under this option (e.g. `llama3.1:8b`) |
 | **Multi-turn** | Allow follow-up queries within the same session |

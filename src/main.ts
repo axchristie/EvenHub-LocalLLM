@@ -1,4 +1,4 @@
-// Local LLM 0.8.0
+// Local LLM 0.8.1
 import {
   waitForEvenAppBridge,
   TextContainerProperty,
@@ -7,7 +7,6 @@ import {
   RebuildPageContainer,
   MenuContainerProperty,
   MenuItemProperty,
-  StartUpPageCreateResult,
   OsEventTypeList,
   utf8ByteLength,
 } from '@evenrealities/even_hub_sdk'
@@ -16,6 +15,7 @@ import {
 interface MenuOptionConfig {
   enabled:   boolean
   key:       string
+  menuName?: string   // name in the glasses menu; blank = use the router key
   label:     string
   model:     string
   multiTurn: boolean
@@ -128,27 +128,45 @@ function pageContainers(content: string): TextContainerProperty[] {
   ]
 }
 
-// The menu is declared together with the page, so settings load first.
+// Draws the page again with the current glasses menu. The menu is replaced as a
+// whole, so every rebuild has to include it.
+async function rebuildPage(content: string): Promise<boolean> {
+  const ok = await bridge.rebuildPageContainer(
+    new RebuildPageContainer({
+      containerTotalNum: 2,
+      textObject: pageContainers(content),
+      menuObject: buildGlassesMenu(),
+    }),
+  )
+  reportMenu(ok ? 'accepted' : 'rejected')
+  return ok
+}
+
+// Shown on the phone, because the glasses give no sign when a menu is missing.
+let createResult = -1
+function reportMenu(rebuild: string): void {
+  const n = glassesOptions.length
+  const text = n === 0
+    ? 'Glasses menu: no enabled options'
+    : `Glasses menu: ${n} option${n === 1 ? '' : 's'} sent, ${rebuild} (create ${createResult})`
+  console.log(`[menu] ${text}`)
+  ;(window as any).__showMenuStatus?.(text)
+}
+
+// Settings load first, because the menu is declared together with the page.
 const existingCfg = await loadConfig()
 if (existingCfg) applyOptions(existingCfg)
 
-const created = await bridge.createStartUpPageContainer(
+createResult = await bridge.createStartUpPageContainer(
   new CreateStartUpPageContainer({
     containerTotalNum: 2,
     textObject: pageContainers('Loading...'),
     menuObject: buildGlassesMenu(),
   }),
 )
-if (created === StartUpPageCreateResult.invalid) {
-  // The menu failed validation. Show the page without it rather than nothing.
-  console.log('[menu] rejected, starting without it')
-  await bridge.createStartUpPageContainer(
-    new CreateStartUpPageContainer({
-      containerTotalNum: 2,
-      textObject: pageContainers('Loading...'),
-    }),
-  )
-}
+// Creating fails if the glasses still hold a page from an earlier launch. That
+// old page keeps working, but without our menu, so always rebuild once.
+await rebuildPage('Loading...')
 
 // -- Helpers ------------------------------------------------------------------
 
@@ -374,11 +392,9 @@ function applyOptions(config: AppConfig): void {
 
 // -- Glasses menu -------------------------------------------------------------
 
-// Menu name = first line of the display label, cut to the 32-byte limit.
+// The user's menu name, or the router key if they left it blank.
 function menuItemName(opt: MenuOptionConfig): string {
-  const firstLine = sanitizeForDisplay(opt.label ?? '')
-    .split('\n').map(l => l.trim()).find(Boolean)
-  let name = firstLine || opt.key || opt.model
+  let name = sanitizeForDisplay(opt.menuName ?? '').trim() || opt.key || opt.model
   while (utf8ByteLength(name) > MENU_NAME_MAX_BYTES) name = name.slice(0, -1)
   return name.trim()
 }
@@ -451,13 +467,7 @@ async function startApp(config: AppConfig): Promise<void> {
   saveConversation()
   applyOptions(newCfg)
   // Rebuild the page so the glasses menu matches the new settings.
-  await bridge.rebuildPageContainer(
-    new RebuildPageContainer({
-      containerTotalNum: 2,
-      textObject: pageContainers('Local LLM'),
-      menuObject: buildGlassesMenu(),
-    }),
-  )
+  await rebuildPage('Local LLM')
   await startApp(newCfg)
 }
 
