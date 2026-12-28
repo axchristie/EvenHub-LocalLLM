@@ -215,7 +215,7 @@ export function paginate(text: string, box: { width: number; height: number }): 
 
 // -- Saved chats --------------------------------------------------------------
 
-const QUESTION_TITLE  = 'Your question '
+const QUESTION_TITLE  = 'You asked '
 const QUESTION_INDENT = '   '
 
 // A question's pages all start with the same header row: the title, then a line

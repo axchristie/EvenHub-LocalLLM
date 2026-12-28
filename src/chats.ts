@@ -1,5 +1,5 @@
-// Reads saved chats and folders from open-webui. Nothing in this file changes
-// anything on the server.
+// Reads saved chats and folders from open-webui, and adds follow-ups to a chat.
+// addToChat() is the only function here that changes anything on the server.
 import { cleanReply } from './text'
 
 const REQUEST_TIMEOUT_MS = 20_000
@@ -8,7 +8,19 @@ const SMALLEST_PAGE      = 10   // open-webui sends 10 or more chats per page
 export interface ChatServer { base: string; apiKey: string }
 export interface ChatSummary { id: string; title: string }
 export interface ChatFolder { id: string; name: string; parentId: string | null }
-export interface ChatMessage { role: 'user' | 'assistant'; text: string }
+export interface ChatMessage {
+  role:     'user' | 'assistant'
+  text:     string          // what the glasses show
+  forModel: string | null   // what the model gets; null for a reply that has no text
+}
+export interface SavedChat {
+  id:           string
+  messages:     ChatMessage[]   // the visible thread, oldest first
+  lastId:       string | null   // open-webui's ID for the last of them
+  model:        string | null   // the model that wrote the latest reply
+  instructions: string          // the chat's own system prompt
+  folderId:     string | null
+}
 
 // The server address, taken from the endpoints already in the settings.
 export function serverBase(...endpoints: string[]): string | null {
@@ -19,12 +31,25 @@ export function serverBase(...endpoints: string[]): string | null {
   return null
 }
 
-async function getJson(server: ChatServer, path: string): Promise<any> {
+export function generateUUID(): string {
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = Math.random() * 16 | 0
+    return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16)
+  })
+}
+
+// Sends a GET, or a POST if there is a body.
+async function request(server: ChatServer, path: string, body?: object): Promise<any> {
   const abort = new AbortController()
   const timer = setTimeout(() => abort.abort(), REQUEST_TIMEOUT_MS)
   try {
     const res = await fetch(`${server.base}/api/v1${path}`, {
-      headers: { 'Authorization': `Bearer ${server.apiKey}` },
+      method:  body ? 'POST' : 'GET',
+      headers: {
+        'Authorization': `Bearer ${server.apiKey}`,
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body:   body ? JSON.stringify(body) : undefined,
       signal: abort.signal,
     })
     if (!res.ok) throw new Error(`Chats ${res.status} ${res.statusText}`)
@@ -56,7 +81,7 @@ export class ChatSource {
   async load(count: number): Promise<void> {
     while (!this.done && this.chats.length < count) {
       const query = this.paged ? `?page=${this.nextPage}&sort_by=updated_at&sort_dir=desc` : ''
-      const items = await getJson(this.server, this.path + query)
+      const items = await request(this.server, this.path + query)
       if (!Array.isArray(items)) throw new Error('Chats parse error')
 
       // A chat can move between pages while we read them, so skip repeats
@@ -76,7 +101,7 @@ export const folderChats = (server: ChatServer, folderId: string) =>
 
 // Most recently changed first, as in open-webui's sidebar.
 export async function fetchFolders(server: ChatServer): Promise<ChatFolder[]> {
-  const items = await getJson(server, '/folders/')
+  const items = await request(server, '/folders/')
   if (!Array.isArray(items)) throw new Error('Chats parse error')
   const ids = new Set(items.map(f => f.id))
   return items
@@ -91,22 +116,95 @@ export async function fetchFolders(server: ChatServer): Promise<ChatFolder[]> {
 
 // -- One chat -----------------------------------------------------------------
 
-export async function fetchChat(server: ChatServer, id: string): Promise<ChatMessage[]> {
-  const item = await getJson(server, `/chats/${encodeURIComponent(id)}`)
+const chatPath = (id: string) => `/chats/${encodeURIComponent(id)}`
+
+export async function fetchChat(server: ChatServer, id: string): Promise<SavedChat> {
+  const item = await request(server, chatPath(id))
   if (!item?.chat) throw new Error('Chats parse error')
-  return visibleThread(item.chat)
-    .filter(m => m.role === 'user' || m.role === 'assistant')
-    .map(m => ({ role: m.role, text: messageText(m) }))
+  const chat   = item.chat
+  const thread = visibleThread(historyOf(chat))
+  const newest = [...thread].reverse()
+  const model  = newest.find(m => m.role === 'assistant' && m.model)?.model
+    ?? newest.find(m => m.models?.[0])?.models[0]
+    ?? chat.models?.[0]
+  return {
+    id,
+    messages:     thread.filter(m => m.role === 'user' || m.role === 'assistant').map(readMessage),
+    lastId:       thread.at(-1)?.id ?? null,
+    model:        model ?? null,
+    instructions: String(chat.params?.system ?? '').trim(),
+    folderId:     item.folder_id ?? null,
+  }
+}
+
+// Adds a question and its reply to the end of a chat. The caller picks both IDs,
+// so that trying again after a lost connection can't add them twice.
+export async function addToChat(
+  server: ChatServer, chat: SavedChat,
+  question: { id: string; text: string }, reply: { id: string; text: string }, model: string,
+): Promise<void> {
+  // Start from the chat as it is now: older versions of open-webui replace the
+  // whole history with what we send, so nothing may be missing from it.
+  const item = await request(server, chatPath(chat.id))
+  if (!item?.chat) throw new Error('Chats parse error')
+  const history  = historyOf(item.chat)
+  const messages = history.messages
+  const parentId = chat.lastId && messages[chat.lastId] ? chat.lastId : visibleThread(history).at(-1)?.id ?? null
+  const now      = Math.floor(Date.now() / 1000)
+
+  const added = [
+    {
+      id: question.id, parentId, childrenIds: [reply.id],
+      role: 'user', content: question.text, timestamp: now, models: [model],
+    },
+    {
+      id: reply.id, parentId: question.id, childrenIds: [],
+      role: 'assistant', content: reply.text, timestamp: now, model, modelIdx: 0, done: true,
+    },
+  ]
+  if (parentId) {
+    const children = messages[parentId].childrenIds ?? []
+    if (!children.includes(question.id)) messages[parentId].childrenIds = [...children, question.id]
+  }
+  for (const message of added) messages[message.id] = message
+  history.currentId = reply.id
+
+  const saved = await request(server, chatPath(chat.id), {
+    chat: {
+      history,
+      // Older versions also keep the visible thread as a list, and search in it
+      ...(Array.isArray(item.chat.messages) ? { messages: visibleThread(history) } : {}),
+    },
+  })
+  if (!saved?.chat?.history?.messages?.[reply.id]) throw new Error('Chats save failed')
+}
+
+interface ChatHistory { messages: Record<string, any>; currentId: string | null }
+
+function historyOf(chat: any): ChatHistory {
+  const stored = chat.history?.messages ?? {}
+  if (Object.keys(stored).length > 0 || !Array.isArray(chat.messages)) {
+    return { ...chat.history, messages: stored, currentId: chat.history?.currentId ?? null }
+  }
+  // Very old chats have only a list, so link its messages together
+  const messages: Record<string, any> = {}
+  let previous: any = null
+  for (const item of chat.messages.filter(Boolean)) {
+    const message = { ...item, id: item.id ?? generateUUID(), parentId: previous?.id ?? null, childrenIds: [] }
+    previous?.childrenIds.push(message.id)
+    messages[message.id] = message
+    previous = message
+  }
+  return { messages, currentId: previous?.id ?? null }
 }
 
 // open-webui keeps every edit and regenerated reply. The thread on screen is the
 // one that ends at currentId, found by following each message to its parent.
-function visibleThread(chat: any): any[] {
-  const messages: Record<string, any> = chat.history?.messages ?? {}
+function visibleThread({ messages, currentId }: ChatHistory): any[] {
   const all = Object.values(messages).filter(m => m && typeof m === 'object')
-  if (all.length === 0) return Array.isArray(chat.messages) ? chat.messages.filter(Boolean) : []
+  if (all.length === 0) return []
 
-  let current = messages[chat.history.currentId]
+  let current = messages[currentId ?? '']
     ?? all.reduce((a, b) => ((b.timestamp ?? 0) >= (a.timestamp ?? 0) ? b : a))
   const thread: any[] = []
   const seen = new Set<any>()
@@ -118,19 +216,21 @@ function visibleThread(chat: any): any[] {
   return thread
 }
 
-function messageText(message: any): string {
+function readMessage(message: any): ChatMessage {
   const raw  = contentText(message.content)
   const text = message.role === 'user'
     ? raw.trim()
     // Some versions leave content empty and keep the reply in output
     : cleanReply(raw) || cleanReply(outputText(message.output))
   const parts = [...attachments(message.files), text].filter(Boolean)
-  if (parts.length > 0) return parts.join('\n')
+  const role  = message.role
+  if (parts.length > 0) return { role, text: parts.join('\n'), forModel: parts.join('\n') }
 
-  if (message.role === 'user')  return '[No text]'
-  if (message.error)            return '[This reply failed]'
-  if (message.done === false)   return '[Still replying]'
-  return '[No text in this reply]'
+  const note = role === 'user'      ? '[No text]'
+    : message.error                 ? '[This reply failed]'
+    : message.done === false        ? '[Still replying]'
+    : '[No text in this reply]'
+  return { role, text: note, forModel: null }
 }
 
 // Text, or a list of text and image parts

@@ -1,4 +1,4 @@
-// Local LLM 0.9.0
+// Local LLM 0.9.1
 import {
   waitForEvenAppBridge,
   TextContainerProperty,
@@ -14,8 +14,8 @@ import {
 } from '@evenrealities/even_hub_sdk'
 import { cleanReply, formatReply, displayText, paginate, questionPages, listLabel } from './text'
 import {
-  serverBase, recentChats, pinnedChats, folderChats, fetchFolders, fetchChat,
-  type ChatServer, type ChatSource, type ChatFolder, type ChatMessage,
+  serverBase, recentChats, pinnedChats, folderChats, fetchFolders, fetchChat, addToChat, generateUUID,
+  type ChatServer, type ChatSource, type ChatFolder, type ChatMessage, type SavedChat,
 } from './chats'
 
 // --- Settings schema ----------------------------------------------------------
@@ -78,13 +78,14 @@ const LIST_NEWEST   = 5
 const LIST_WIDTH    = 540   // widest title that stays on one row
 // -----------------------------------------------------------------------------
 
-type Message  = { role: 'user' | 'assistant'; content: string }
+type Message  = { role: 'system' | 'user' | 'assistant'; content: string }
 type AppState =
   | 'unconfigured'
   | 'menu_listening' | 'menu_processing'
   | 'query_listening' | 'query_processing'
   | 'response'
   | 'chats_loading' | 'chats_list' | 'chats_reading' | 'chats_error'
+  | 'followup_listening' | 'followup_processing'
 
 let cfg: AppConfig | null = null
 let menuOptions: Record<string, MenuOptionConfig> = {}   // by router key (voice)
@@ -252,13 +253,6 @@ await rebuildPage('Loading...')
 
 // -- Helpers ------------------------------------------------------------------
 
-function generateUUID(): string {
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
-    const r = Math.random() * 16 | 0
-    return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16)
-  })
-}
-
 function rms(chunk: Uint8Array): number {
   const samples = new Int16Array(chunk.buffer, chunk.byteOffset, chunk.byteLength / 2)
   let sum = 0
@@ -320,7 +314,11 @@ let lastSwipeStep = 0
 
 function responseHud(): string {
   const counter = pages.length > 1 ? `${currentPage + 1}/${pages.length}   ` : ''
-  if (state === 'chats_reading') return `${counter}●━ Menu   ●● Back`
+  if (state === 'chats_reading') {
+    return followUpProblem
+      ? `${counter}${followUpProblem.pill}   ● Try again   ●● Back`
+      : `${counter}● Follow up   ●━ Menu   ●● Back`
+  }
   const tap     = activeOption?.multiTurn ? 'Follow up' : 'Start over'
   return `${counter}● ${tap}   ●━ Menu   ●● Exit`
 }
@@ -614,7 +612,7 @@ if (existingCfg) {
 // -- Glasses experience -------------------------------------------------------
 
 function isListening(): boolean {
-  return state === 'menu_listening' || state === 'query_listening'
+  return state === 'menu_listening' || state === 'query_listening' || state === 'followup_listening'
 }
 
 async function startMenuListening(): Promise<void> {
@@ -663,16 +661,19 @@ async function transcribeAudio(wav: Blob): Promise<string> {
   return json.text ?? ''
 }
 
-async function chatCompletion(history: Message[], model: string): Promise<string> {
+async function chatCompletion(history: Message[], model: string, extra: object = {}): Promise<string> {
   const res = await fetch(cfg!.chatEndpoint, {
     method: 'POST',
     headers: {
       'Authorization': `Bearer ${cfg!.apiKey}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ model, messages: history }),
+    body: JSON.stringify({ model, messages: history, ...extra }),
   })
-  if (!res.ok) throw new Error(`Chat ${res.status} ${res.statusText}`)
+  if (!res.ok) {
+    const noModel = /model not found/i.test(await res.text().catch(() => ''))
+    throw new Error(`Chat ${res.status} ${res.statusText}${noModel ? ' (model not found)' : ''}`)
+  }
   const text = await res.text()
   console.log(`[chat] raw response length: ${text.length}`)
 
@@ -845,14 +846,20 @@ async function processQueryAudio(): Promise<void> {
 }
 
 // -- Saved chats --------------------------------------------------------------
-// Browse and read only. chatViews holds the lists the user came through, newest
-// last, so going back never needs the network.
+// chatViews holds the lists the user came through, newest last, so going back
+// never needs the network.
 
 interface ListRow { label: string; open?: () => Promise<void> }
 
 let chatViews: ListRow[][] = []
 let chatFolders: ChatFolder[] = []
 let retryChats: (() => Promise<void>) | null = null
+let openedChat: SavedChat | null = null
+
+// Set when a follow-up couldn't be answered or saved. It shows in the pill, so
+// the page stays readable, until the user tries again or double-taps.
+interface FollowUpProblem { pill: string; retry: () => Promise<void> }
+let followUpProblem: FollowUpProblem | null = null
 
 const LIST_HUD        = '● Open   ●━ Menu   ●● Back'
 const CHATS_ERROR_HUD = '● Try again   ●━ Menu   ●● Back'
@@ -867,6 +874,7 @@ async function startChats(): Promise<void> {
   savedTurns  = 0
   chatViews   = []
   chatFolders = []
+  followUpProblem = null
   state = 'chats_loading'
   if (wasListening) await bridge.audioControl(false)
   if (run !== runId) return
@@ -904,10 +912,9 @@ async function openList(load: () => Promise<ListRow[]>): Promise<void> {
 
 async function openChat(id: string): Promise<void> {
   await loadChats(() => openChat(id), async isCurrent => {
-    const messages = await fetchChat(chatServer!, id)
+    const chat = await fetchChat(chatServer!, id)
     if (!isCurrent()) return
-    showChat(messages)
-    await showPage()
+    await showChat(chat)
   })
 }
 
@@ -1027,9 +1034,18 @@ async function onListTap(index: number): Promise<void> {
 }
 
 // Up one level: chat to list, folder to the list above it, top list to the main menu.
+// During a follow-up it cancels that and stays on the same page.
 async function chatsBack(): Promise<void> {
   runId++
   stopPillAnimation()
+  if (state === 'followup_listening' || state === 'followup_processing' || followUpProblem) {
+    const wasListening = isListening()
+    followUpProblem = null
+    state = 'chats_reading'
+    await setHud(responseHud())
+    if (wasListening) await bridge.audioControl(false)
+    return
+  }
   if (state === 'chats_list') chatViews.pop()
   if (chatViews.length === 0) {
     await startMenuListening()
@@ -1043,17 +1059,20 @@ async function chatsBack(): Promise<void> {
 
 // Page numbers count through the whole chat. It opens on the latest reply, so
 // "80/85" shows there is more above.
-function showChat(messages: ChatMessage[]): void {
+async function showChat(chat: SavedChat, problem: FollowUpProblem | null = null): Promise<void> {
   stopPillAnimation()
-  pages       = []
-  currentPage = 0
-  for (const message of messages) {
-    if (message.role === 'assistant' || message === messages.at(-1)) currentPage = pages.length
+  openedChat      = chat
+  followUpProblem = problem
+  pages           = []
+  currentPage     = 0
+  for (const message of chat.messages) {
+    if (message.role === 'assistant' || message === chat.messages.at(-1)) currentPage = pages.length
     pages.push(...messagePages(message))
   }
   if (pages.length === 0) pages = ['This chat is empty.']
   currentPage = Math.min(currentPage, pages.length - 1)
   state = 'chats_reading'
+  await showPage()
 }
 
 function messagePages(message: ChatMessage): string[] {
@@ -1063,8 +1082,145 @@ function messagePages(message: ChatMessage): string[] {
 }
 
 function inChats(): boolean {
-  return state === 'chats_loading' || state === 'chats_list'
-      || state === 'chats_reading' || state === 'chats_error'
+  return state.startsWith('chats_') || state.startsWith('followup_')
+}
+
+// -- Follow-ups in a saved chat -----------------------------------------------
+// Can start from any page. The page stays on screen until the reply is ready.
+
+async function startFollowUp(): Promise<void> {
+  const run = ++runId
+  stopPillAnimation()
+  resetAudio()
+  followUpProblem = null
+  state = 'followup_listening'
+  await setHud(listeningHud())
+  if (run !== runId) return
+  await bridge.audioControl(true)
+}
+
+async function processFollowUpAudio(): Promise<void> {
+  const run = runId
+  state = 'followup_processing'
+  startPillAnimation()
+  await bridge.audioControl(false)
+  if (run !== runId) return
+  if (pcmChunks.length < MIN_CHUNKS) { await startFollowUp(); return }
+  await transcribeFollowUp(buildWav(pcmChunks))
+}
+
+async function transcribeFollowUp(wav: Blob): Promise<void> {
+  await followUpStep(() => transcribeFollowUp(wav), async isCurrent => {
+    const question = (await transcribeAudio(wav)).trim()
+    if (!isCurrent()) return
+    console.log(`[followup] transcript: "${question}"`)
+    if (question) await askFollowUp(question)
+    else await startFollowUp()
+  })
+}
+
+async function askFollowUp(question: string): Promise<void> {
+  await followUpStep(() => askFollowUp(question), async isCurrent => {
+    // Read the chat again, in case it has moved on in the browser
+    const server = chatServer!
+    const chat   = await fetchChat(server, openedChat!.id)
+    if (!isCurrent()) return
+    if (!chat.model) throw new Error('No model (model not found)')
+
+    const answer = cleanReply(await chatCompletion(
+      followUpMessages(chat, question),
+      chat.model,
+      chat.folderId ? { folder_id: chat.folderId } : {},   // applies the folder's instructions
+    ))
+    if (!isCurrent()) return
+    if (!answer) throw new Error('Empty reply')
+
+    const asked   = { id: generateUUID(), text: question }
+    const replied = { id: generateUUID(), text: answer }
+    const updated: SavedChat = {
+      ...chat,
+      lastId: replied.id,
+      messages: [
+        ...chat.messages,
+        { role: 'user',      text: question, forModel: question },
+        { role: 'assistant', text: answer,   forModel: answer },
+      ],
+    }
+    await saveFollowUp(updated, () => addToChat(server, chat, asked, replied, chat.model!))
+  })
+}
+
+// Saves first, so a reply on screen without a warning is always in the chat.
+async function saveFollowUp(updated: SavedChat, save: () => Promise<void>): Promise<void> {
+  const run = runId
+  try {
+    await save()
+    console.log('[followup] saved')
+    if (run === runId) await showChat(updated)
+  } catch (err) {
+    console.log('[followup] save failed:', String(err))
+    if (run !== runId) return
+    // The reply is still worth reading
+    await showChat(updated, { pill: '× Not saved', retry: () => retrySave(save) })
+  }
+}
+
+async function retrySave(save: () => Promise<void>): Promise<void> {
+  const run = ++runId
+  state = 'followup_processing'
+  startPillAnimation('Saving')
+  let saved = true
+  await save().catch(err => {
+    saved = false
+    console.log('[followup] save failed:', String(err))
+  })
+  if (run !== runId) return
+  stopPillAnimation()
+  if (saved) followUpProblem = null
+  state = 'chats_reading'
+  await setHud(responseHud())
+}
+
+// Runs one step of a follow-up. If it fails, the user is back on the same page
+// with the reason in the pill, and can try again without repeating themselves.
+async function followUpStep(
+  retry: () => Promise<void>,
+  work: (isCurrent: () => boolean) => Promise<void>,
+): Promise<void> {
+  const run = ++runId
+  state = 'followup_processing'
+  startPillAnimation()
+  try {
+    await work(() => run === runId)
+  } catch (err) {
+    if (run !== runId) return
+    stopPillAnimation()
+    state = 'chats_reading'
+    followUpProblem = { pill: followUpError(err), retry }
+    await setHud(responseHud())
+  }
+}
+
+function followUpError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err)
+  if (/model not found/i.test(msg))     { console.log('[error]', msg); return '× Model not found' }
+  if (/\bChats 40[14]\b/.test(msg))     { console.log('[error]', msg); return '× Chat not found' }
+  if (/empty reply/i.test(msg))         { console.log('[error]', msg); return '× Empty reply' }
+  return friendlyError(err).pill
+}
+
+// The chat so far, plus the new question. Some models refuse two messages in a
+// row from the same side, which happens after a failed reply, so those are joined.
+function followUpMessages(chat: SavedChat, question: string): Message[] {
+  const messages: Message[] = []
+  for (const { role, forModel } of [...chat.messages, { role: 'user' as const, forModel: question }]) {
+    if (!forModel) continue
+    const last = messages.at(-1)
+    if (last?.role === role) last.content += '\n\n' + forModel
+    else messages.push({ role, content: forModel })
+  }
+  if (chat.instructions) messages.unshift({ role: 'system', content: chat.instructions })
+  return messages
 }
 
 // -- Audio --------------------------------------------------------------------
@@ -1111,6 +1267,7 @@ async function onAudio(audioPcm: Uint8Array): Promise<void> {
 async function finishRecording(): Promise<void> {
   if (state === 'menu_listening') await processMenuAudio()
   else if (state === 'query_listening') await processQueryAudio()
+  else if (state === 'followup_listening') await processFollowUpAudio()
 }
 
 // -- Event routing -------------------------------------------------------------
@@ -1188,6 +1345,12 @@ const unsubscribe = bridge.onEvenHubEvent(async event => {
 
   if (state === 'chats_error') {
     await retryChats?.()
+    return
+  }
+
+  if (state === 'chats_reading') {
+    if (followUpProblem) await followUpProblem.retry()
+    else await startFollowUp()
     return
   }
 

@@ -228,24 +228,32 @@ Launch the app from the Even Realities iPhone app. From that point, everything i
 |---|---|
 | Speak (auto) | Menu listening starts immediately — speak a menu option |
 | Silence (~1.5s) | Recording stops automatically |
-| Single tap | Follow up (multi-turn) / return to menu (single-turn) |
+| Single tap | Follow up (multi-turn and saved chats) / return to menu (single-turn) |
 | Tap, then press and hold | Open the glasses menu: pick any menu option directly, open your saved chats, or return to the main menu |
 | Swipe down / up | Next / previous page of a reply or saved chat |
 | Double-tap | Exit the app, or go back one level inside Chats |
 
 The app adapts automatically to background noise — it measures ambient sound levels at the start of each recording and sets the silence threshold relative to your environment. It works in quiet rooms and noisy environments like moving cars.
 
-### Reading saved chats
+### Saved chats
 
 Pick **Chats** in the glasses menu to browse the chats saved in open-webui, including those started in the browser.
 
 - The list follows open-webui's sidebar: chats that aren't in a folder come first, newest at the top, and sorted chats are inside their folders. **Older chats** and **Pinned** appear when there are any.
 - Swipe to move through the list and tap to open. To go up a level, double-tap or choose **Back** at the bottom of a list.
 - A chat opens on its latest reply. Page numbers count through the whole chat, so `80/85` means there are 79 pages above: swipe up to read them.
-- Pages with a **Your question** line across the top are yours. Pages without it are the model's.
+- Pages with a **You asked** line across the top are yours. Pages without it are the model's.
 - Images and attached files appear only as a marker, such as `[Image]`.
 
-Chats are read-only on the glasses for now. No extra settings are needed: the app uses the server address from your **Chats Endpoint**.
+**To ask a follow-up**, tap on any page and speak. You don't have to go to the last page first, and the page you're on stays in view while you talk.
+
+- The model gets the whole conversation, whichever page you were on, along with any instructions set on the chat or its folder. It doesn't get attached images or files.
+- The model that wrote the latest reply answers.
+- The question and reply are always saved to the end of that chat in open-webui. The **Save chat** setting only applies to new conversations.
+- Double-tap to cancel and stay on the same page.
+- If something goes wrong, the reason appears at the bottom of the screen: tap to try again without repeating your question. **Not saved** means the reply arrived but isn't in the chat yet, so tap to save it.
+
+No extra settings are needed: the app uses the server address from your **Chats Endpoint**.
 
 ---
 
@@ -292,6 +300,9 @@ The silence detector is adaptive but has limits in very loud environments. Incre
 **Chats shows an error, or folders are missing**
 Chats uses the server in your **Chats Endpoint**, so check that address first. If your open-webui limits which endpoints API keys can use, it also needs to allow `/api/v1/chats` and `/api/v1/folders`. Folders are left out of the list if they are switched off in open-webui.
 
+**"Model not found" after a follow-up**
+The model that wrote the chat's latest reply is no longer available in open-webui. Send one message with another model in the browser, then open the chat again on the glasses.
+
 **"Load failed" or network errors in the simulator**
 CORS. The simulator runs in a browser WebView subject to CORS restrictions. Add a Vite dev proxy in `vite.config.ts` pointing to your open-webui host. This is not needed on real hardware.
 
@@ -305,7 +316,7 @@ Ensure the Even Realities iPhone app has background app refresh enabled in iOS S
 ```
 ├── src/
 │   ├── main.ts          # App logic — glasses display, audio pipeline, routing
-│   ├── chats.ts         # Reads saved chats and folders from open-webui
+│   ├── chats.ts         # Reads saved chats and folders, and saves follow-ups
 │   └── text.ts          # Turns replies into pages that fit the glasses
 ├── index.html           # Settings UI rendered in the Even Realities iPhone app
 ├── app.json             # Even Hub manifest
