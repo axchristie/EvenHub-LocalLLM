@@ -1,4 +1,4 @@
-// Local LLM 0.8.1
+// Local LLM 0.8.2
 import {
   waitForEvenAppBridge,
   TextContainerProperty,
@@ -10,6 +10,7 @@ import {
   OsEventTypeList,
   utf8ByteLength,
 } from '@evenrealities/even_hub_sdk'
+import { cleanReply, formatReply, displayText, paginate } from './text'
 
 // --- Settings schema ----------------------------------------------------------
 interface MenuOptionConfig {
@@ -43,13 +44,20 @@ const DEFAULT_SILENCE_DURATION   = 20
 const DEFAULT_MIN_SPEECH_CHUNKS  = 3
 const DEFAULT_CALIBRATION_CHUNKS = 10
 const MIN_CHUNKS                 = 10
-const MAX_CONTENT_CHARS          = 1900   // textContainerUpgrade limit is 2000
 
 // Layout - 576x288 canvas
-const CONTENT_HEIGHT = 220
-const GAP            = 4
-const PILL_Y         = CONTENT_HEIGHT + GAP
-const PILL_HEIGHT    = 60
+const CONTENT_WIDTH   = 576
+const CONTENT_HEIGHT  = 236
+const CONTENT_PADDING = 6
+const PILL_Y          = 242
+const PILL_HEIGHT     = 44
+const PAGE_BOX = {
+  width:  CONTENT_WIDTH  - 2 * CONTENT_PADDING,
+  height: CONTENT_HEIGHT - 2 * CONTENT_PADDING,   // 8 lines of text
+}
+
+// One swipe can arrive more than once; ignore repeats in the same direction.
+const SWIPE_REPEAT_MS = 300
 
 // Glasses menu (tap, then press and hold). Item IDs must be unique and
 // non-zero: options use 1..5 in settings order, "Main menu" uses 100.
@@ -94,18 +102,18 @@ let pillAnimationTimer: ReturnType<typeof setInterval> | null = null
 
 const bridge = await waitForEvenAppBridge()
 
-// Two stacked text containers: scrollable content on top, status pill below.
+// Two stacked text containers: one page of content on top, status pill below.
 function pageContainers(content: string): TextContainerProperty[] {
   return [
     new TextContainerProperty({
       xPosition:     0,
       yPosition:     0,
-      width:         576,
+      width:         CONTENT_WIDTH,
       height:        CONTENT_HEIGHT,
       borderWidth:   0,
       borderColor:   0,
       borderRadius:  0,
-      paddingLength: 6,
+      paddingLength: CONTENT_PADDING,
       containerID:   1,
       containerName: 'content',
       content,
@@ -206,80 +214,59 @@ function buildWav(chunks: Uint8Array[]): Blob {
   return new Blob([header, pcm], { type: 'audio/wav' })
 }
 
-// Sanitize model output for the G2 display. The firmware font supports a
-// limited character set; unsupported typographic codepoints (fractions,
-// en/em dashes, curly quotes, math symbols, emoji) can cause
-// textContainerUpgrade to silently fail, leaving stale content on screen.
-// Reasoning models like nemotron are especially prone to emitting these,
-// particularly in formatted content such as recipes. We normalize the
-// common offenders to ASCII equivalents and strip anything else outside
-// a safe range. (Note: the pill HUD glyphs we use deliberately — ■ ▶ ● ▲ —
-// are known-good, so we do not strip the geometric-shapes block.)
-function sanitizeForDisplay(text: string): string {
-  return text
-    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")        // curly/low single quotes
-    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')        // curly/low double quotes
-    .replace(/[\u2010\u2011\u2012\u2013\u2014\u2015]/g, '-') // hyphens, en/em dashes
-    .replace(/\u2026/g, '...')                            // ellipsis
-    .replace(/\u00BD/g, '1/2')                            // 1/2
-    .replace(/\u00BC/g, '1/4')                            // 1/4
-    .replace(/\u00BE/g, '3/4')                            // 3/4
-    .replace(/\u2153/g, '1/3').replace(/\u2154/g, '2/3')  // thirds
-    .replace(/[\u2150-\u215F\u2189]/g, '')               // any other fraction glyphs
-    .replace(/\u00D7/g, 'x')                              // multiplication sign
-    .replace(/\u00F7/g, '/')                              // division sign
-    .replace(/\u2248/g, '~').replace(/\u2245/g, '~')      // approximately
-    .replace(/[\u2260\u2264\u2265]/g, m =>               // != <= >=
-      m === '\u2260' ? '!=' : m === '\u2264' ? '<=' : '>=')
-    .replace(/\u00B0/g, ' deg')                           // degree sign
-    .replace(/[\u00A0\u2007\u202F]/g, ' ')               // non-breaking / figure spaces
-    .replace(/[\u2022\u00B7\u2219]/g, '-')               // bullets -> dash
-    .replace(/\u2122/g, '(TM)').replace(/\u00AE/g, '(R)').replace(/\u00A9/g, '(C)')
-    .replace(/\u20AC/g, 'EUR').replace(/\u00A3/g, 'GBP').replace(/\u00A5/g, 'JPY')
-    // Fold common accented Latin letters to their base form so words like
-    // "cafe", "jalapeno", "puree" degrade gracefully rather than losing
-    // letters entirely in the allowlist sweep below.
-    .replace(/[\u00C0-\u00C5]/g, 'A').replace(/[\u00E0-\u00E5]/g, 'a')
-    .replace(/[\u00C8-\u00CB]/g, 'E').replace(/[\u00E8-\u00EB]/g, 'e')
-    .replace(/[\u00CC-\u00CF]/g, 'I').replace(/[\u00EC-\u00EF]/g, 'i')
-    .replace(/[\u00D2-\u00D6]/g, 'O').replace(/[\u00F2-\u00F6]/g, 'o')
-    .replace(/[\u00D9-\u00DC]/g, 'U').replace(/[\u00F9-\u00FC]/g, 'u')
-    .replace(/\u00D1/g, 'N').replace(/\u00F1/g, 'n')
-    .replace(/\u00C7/g, 'C').replace(/\u00E7/g, 'c')
-    .replace(/\u00DD/g, 'Y').replace(/[\u00FD\u00FF]/g, 'y')
-    .replace(/\u00DF/g, 'ss')
-    // Strip emoji / pictographs / dingbats (but NOT the box-drawing /
-    // block-elements / geometric-shapes span U+2500-U+25FF, preserved below)
-    .replace(/[\u{1F000}-\u{1FFFF}]/gu, '')
-    .replace(/[\u2600-\u26FF\u2700-\u27BF]/g, '')
-    // Drop remaining control characters except newline (U+000A) and tab
-    .replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
-    // Allowlist catch-all: keep tab, newline, printable ASCII, and the
-    // Box Drawing + Block Elements + Geometric Shapes span (U+2500-U+25FF).
-    // These render correctly on the G2 firmware (confirmed in use): the
-    // pill glyphs (\u25A0 \u25B6 \u25CF \u25B2), divider lines (\u2500),
-    // and progress-bar blocks (\u2588 full, \u2591 light shade) used by
-    // dashboard-style pipeline output all live here. Anything else still
-    // present after the targeted normalizations above — CJK, exotic
-    // symbols, emoji, unanticipated model output — is dropped so it can
-    // never silently break the display.
-    .replace(/[^\x09\x0A\x20-\x7E\u2500-\u25FF]/g, '')
+// Text updates go out one at a time, in order, so fast swipes can't overlap.
+let writes: Promise<unknown> = Promise.resolve()
+function writeText(containerID: number, containerName: string, content: string): Promise<void> {
+  const write = writes.then(async () => {
+    const ok = await bridge.textContainerUpgrade(
+      new TextContainerUpgrade({ containerID, containerName, content }),
+    )
+    if (!ok) console.log(`[display] ${containerName} update rejected, ${content.length} characters`)
+  })
+  writes = write.catch(err => console.log('[display] update failed:', err))
+  return write
 }
 
-async function setContent(text: string): Promise<void> {
-  const clean = sanitizeForDisplay(text)
-  const display = clean.length <= MAX_CONTENT_CHARS
-    ? clean
-    : clean.slice(0, MAX_CONTENT_CHARS) + '...'
-  await bridge.textContainerUpgrade(
-    new TextContainerUpgrade({ containerID: 1, containerName: 'content', content: display }),
-  )
+function setContent(text: string): Promise<void> {
+  return writeText(1, 'content', paginate(displayText(text), PAGE_BOX)[0] ?? ' ')
 }
 
-async function setHud(text: string): Promise<void> {
-  await bridge.textContainerUpgrade(
-    new TextContainerUpgrade({ containerID: 2, containerName: 'hud', content: text }),
-  )
+function setHud(text: string): Promise<void> {
+  return writeText(2, 'hud', text)
+}
+
+// -- Reply pages --------------------------------------------------------------
+
+let pages: string[] = []
+let currentPage   = 0
+let lastSwipeTime = 0
+let lastSwipeStep = 0
+
+function responseHud(): string {
+  const counter = pages.length > 1 ? `${currentPage + 1}/${pages.length}   ` : ''
+  const tap     = activeOption?.multiTurn ? 'Follow up' : 'Start over'
+  return `${counter}● ${tap}   ●━ Menu   ●● Exit`
+}
+
+async function showReply(reply: string): Promise<void> {
+  pages = paginate(displayText(formatReply(reply)), PAGE_BOX)
+  if (pages.length === 0) pages = ['No readable response.']
+  currentPage = 0
+  await Promise.all([writeText(1, 'content', pages[0]), setHud(responseHud())])
+}
+
+// step: 1 = next page, -1 = previous page
+async function turnPage(step: number): Promise<void> {
+  const now    = Date.now()
+  const repeat = step === lastSwipeStep && now - lastSwipeTime < SWIPE_REPEAT_MS
+  if (repeat) return
+  lastSwipeTime = now
+  lastSwipeStep = step
+
+  const target = currentPage + step
+  if (target < 0 || target >= pages.length) return
+  currentPage = target
+  await Promise.all([writeText(1, 'content', pages[target]), setHud(responseHud())])
 }
 
 // Gestures in the pill: ● tap, ●● double-tap, ●━ tap then hold.
@@ -394,7 +381,7 @@ function applyOptions(config: AppConfig): void {
 
 // The user's menu name, or the router key if they left it blank.
 function menuItemName(opt: MenuOptionConfig): string {
-  let name = sanitizeForDisplay(opt.menuName ?? '').trim() || opt.key || opt.model
+  let name = displayText(opt.menuName ?? '').trim() || opt.key || opt.model
   while (utf8ByteLength(name) > MENU_NAME_MAX_BYTES) name = name.slice(0, -1)
   return name.trim()
 }
@@ -606,25 +593,19 @@ async function chatCompletion(history: Message[], model: string): Promise<string
 
   // Streaming (SSE) response
   if (text.trimStart().startsWith('data:')) {
-    const parsed = text
-      .split('\n')
-      .map(l => l.trim())
-      // Accept "data:" with or without a trailing space; skip the [DONE] sentinel
-      .filter(l => l.startsWith('data:') && !l.includes('[DONE]'))
-      .map(line => {
-        try {
-          const json = JSON.parse(line.replace(/^data:\s*/, ''))
-          const choice = json.choices?.[0]
-          // Prefer streamed delta content; fall back to message content,
-          // then to reasoning fields some reasoning models use
-          return choice?.delta?.content
-              ?? choice?.message?.content
-              ?? choice?.delta?.reasoning_content
-              ?? choice?.delta?.reasoning
-              ?? ''
-        } catch { return '' }
-      })
-      .join('')
+    let answer = ''
+    let thinking = ''
+    for (const line of text.split('\n').map(l => l.trim())) {
+      // Accept "data:" with or without a space; skip the [DONE] marker
+      if (!line.startsWith('data:') || line.includes('[DONE]')) continue
+      try {
+        const choice = JSON.parse(line.replace(/^data:\s*/, '')).choices?.[0]
+        answer   += choice?.delta?.content ?? choice?.message?.content ?? ''
+        thinking += choice?.delta?.reasoning_content ?? choice?.delta?.reasoning ?? ''
+      } catch { /* skip malformed lines */ }
+    }
+    // Reasoning is only shown if the model sent nothing else
+    const parsed = answer.trim() ? answer : thinking
     console.log(`[chat] parsed streamed reply length: ${parsed.length}`)
     return parsed
   }
@@ -634,8 +615,8 @@ async function chatCompletion(history: Message[], model: string): Promise<string
     const json = JSON.parse(text)
     const choice = json.choices?.[0]
     const content = choice?.message?.content
-                 ?? choice?.message?.reasoning_content
-                 ?? ''
+                 || choice?.message?.reasoning_content
+                 || ''
     console.log(`[chat] parsed non-stream reply length: ${content.length}`)
     return content
   } catch {
@@ -708,7 +689,7 @@ async function processMenuAudio(): Promise<void> {
       [{ role: 'user', content: transcript }], cfg!.routerModel,
     )
     if (run !== runId) return
-    const key    = routerReply.trim().toUpperCase()
+    const key    = cleanReply(routerReply).toUpperCase()
     console.log(`[menu] router key: "${key}"`)
     const option = menuOptions[key]
     if (!option) {
@@ -751,14 +732,11 @@ async function processQueryAudio(): Promise<void> {
     if (!transcript.trim()) { await startQueryListening(); return }
 
     conversationHistory.push({ role: 'user', content: transcript })
-    const reply = await chatCompletion(conversationHistory, activeOption!.model)
+    const reply = cleanReply(await chatCompletion(conversationHistory, activeOption!.model))
     if (run !== runId) return
 
-    // Guard against empty replies. An empty string passed to
-    // textContainerUpgrade is ignored by the firmware, leaving the stale
-    // menu label on screen. Show an explicit message instead so the user
-    // is never left staring at unchanged text.
-    const safeReply = reply.trim() ||
+    // Never leave the old text on screen when a reply comes back empty
+    const safeReply = reply ||
       'No readable response.\nThe model may have returned\nan empty or unsupported reply.\nTap to try again.'
 
     conversationHistory.push({ role: 'assistant', content: safeReply })
@@ -766,13 +744,8 @@ async function processQueryAudio(): Promise<void> {
     stopPillAnimation()
     state = 'response'
 
-    await setContent(safeReply)
-    if (activeOption!.multiTurn) {
-      await setHud('● Follow up   ●━ Menu   ●● Exit')
-    } else {
-      await setHud('● Start over   ●━ Menu   ●● Exit')
-      if (reply.trim()) saveConversation()
-    }
+    await showReply(safeReply)
+    if (!activeOption!.multiTurn && reply) saveConversation()
   } catch (err) {
     if (run !== runId) return
     stopPillAnimation()
@@ -780,7 +753,8 @@ async function processQueryAudio(): Promise<void> {
     // Drop the unanswered question so a follow-up doesn't send it again
     if (conversationHistory.at(-1)?.role === 'user') conversationHistory.pop()
     const fe = friendlyError(err)
-    await setContent(fe.content + '\n\n(Tap to start over)')
+    pages = []
+    await setContent(fe.content + '\n\n(Tap to try again)')
     await setHud(fe.pill)
   }
 }
@@ -881,7 +855,13 @@ const unsubscribe = bridge.onEvenHubEvent(async event => {
     return
   }
 
-  // Scrolling is handled by the glasses; everything else that isn't a tap is ignored.
+  // Each page fits the screen, so every swipe arrives as reaching the top or bottom.
+  if (textType === OsEventTypeList.SCROLL_TOP_EVENT || textType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
+    if (state === 'response') await turnPage(textType === OsEventTypeList.SCROLL_BOTTOM_EVENT ? 1 : -1)
+    return
+  }
+
+  // Everything else that isn't a tap is ignored.
   if (sysType !== OsEventTypeList.CLICK_EVENT && textType !== OsEventTypeList.CLICK_EVENT) return
 
   if (isListening()) {

@@ -230,7 +230,7 @@ Launch the app from the Even Realities iPhone app. From that point, everything i
 | Silence (~1.5s) | Recording stops automatically |
 | Single tap | Follow up (multi-turn) / return to menu (single-turn) |
 | Tap, then press and hold | Open the glasses menu: pick any menu option directly, or return to the main menu |
-| Swipe up / down | Scroll through a long reply |
+| Swipe down / up | Next / previous page of a reply |
 | Double-tap | Exit the app |
 
 The app adapts automatically to background noise — it measures ambient sound levels at the start of each recording and sets the silence threshold relative to your environment. It works in quiet rooms and noisy environments like moving cars.
@@ -289,7 +289,8 @@ Ensure the Even Realities iPhone app has background app refresh enabled in iOS S
 
 ```
 ├── src/
-│   └── main.ts          # App logic — glasses display, audio pipeline, routing
+│   ├── main.ts          # App logic — glasses display, audio pipeline, routing
+│   └── text.ts          # Turns replies into pages that fit the glasses
 ├── index.html           # Settings UI rendered in the Even Realities iPhone app
 ├── app.json             # Even Hub manifest
 ├── vite.config.ts       # Vite config (includes dev CORS proxy)
