@@ -1,4 +1,4 @@
-// Local LLM 0.8.2
+// Local LLM 0.8.3
 import {
   waitForEvenAppBridge,
   TextContainerProperty,
