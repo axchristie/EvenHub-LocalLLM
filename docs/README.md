@@ -1,6 +1,6 @@
 # EvenHub-LocalLLM
 
-A voice-driven AI assistant app for the [Even Realities G2](https://www.evenrealities.com) smart glasses. Speak a menu option, speak your query, read the reply on your G2s — entirely hands-free, entirely on your own infrastructure.
+A voice-driven AI assistant app for the [Even Realities G2](https://www.evenrealities.com) smart glasses. Speak a menu option, speak your query and read the reply on your G2s, all on your own infrastructure. You can also open the chats saved in your open-webui and pick up where you left off.
 
 ---
 
@@ -31,7 +31,7 @@ Before installing the app, you need the following in place:
 - A server (Linux, Windows, or Mac) with a GPU capable of running local LLMs — an RTX 3080 or equivalent is a reasonable minimum for useful model sizes
 
 ### Software stack
-- [open-webui](https://github.com/open-webui/open-webui) installed and running on your server
+- [open-webui](https://github.com/open-webui/open-webui) installed and running on your server. This version was tested with 0.10.2 and 0.14.3
 - [Ollama](https://ollama.com) (recommended) or another OpenAI-compatible backend connected to open-webui
 - [Tailscale](https://tailscale.com) installed on both your server and your iPhone
 - An Even Hub developer account at [evenhub.evenrealities.com](https://evenhub.evenrealities.com)
@@ -46,10 +46,10 @@ Follow the [open-webui installation guide](https://docs.openwebui.com) for your 
 
 ```bash
 pip install open-webui
-open-webui serve
+open-webui serve --port 3000
 ```
 
-open-webui runs on port `3000` by default. Once running, open it in a browser and create an admin account.
+This guide uses port `3000`. Without `--port`, `open-webui serve` uses `8080`. Once running, open it in a browser and create an admin account.
 
 **Enable Whisper STT:**
 
@@ -154,7 +154,7 @@ Search for **Local LLM** in the Even Hub section of the Even Realities iPhone ap
 Clone this repository:
 
 ```bash
-git clone https://github.com/yourusername/EvenHub-LocalLLM.git
+git clone https://github.com/axchristie/EvenHub-LocalLLM.git
 cd EvenHub-LocalLLM
 npm install
 ```
@@ -188,7 +188,7 @@ Upload `localllm.ehpk` to [evenhub.evenrealities.com](https://evenhub.evenrealit
 
 ## Configuring the app
 
-On first launch, the Even Realities iPhone app displays a settings form. Fill in all fields before starting.
+On first launch, the Even Realities iPhone app displays a settings form. Fill in all fields, then tap **Test Connection**. It checks what you typed: the chat address with your router model, speech-to-text, and saved chats. When all three say OK, tap **Save & Start**.
 
 ### Connection settings
 
@@ -208,10 +208,11 @@ Each option has the following fields:
 |---|---|
 | **Enabled** | Toggle the option on or off |
 | **Router Key** | The exact keyword your router model returns (e.g. `VOICE_ASSISTANT`) — must match your system prompt exactly |
+| **Menu Name** | Name shown in the glasses menu, up to 20 characters. Leave blank to use the router key |
 | **Display Label** | Text shown on the glasses when this option is selected (e.g. `Voice Assistant\nSpeak your query.`) |
 | **Model** | The open-webui model ID to use for queries under this option (e.g. `llama3.1:8b`) |
 | **Multi-turn** | Allow follow-up queries within the same session |
-| **Save chat** | Save the exchange to open-webui chat history, viewable later in the browser |
+| **Save chat** | Save the conversation to open-webui after every reply, so you can open it later in the browser or under **Chats**. When this is off, the app saves nothing |
 
 Settings are saved to local storage and persist between sessions. Tap **⚙ Edit Settings** in the iPhone app at any time to update them.
 
@@ -226,12 +227,33 @@ Launch the app from the Even Realities iPhone app. From that point, everything i
 | Gesture | Effect |
 |---|---|
 | Speak (auto) | Menu listening starts immediately — speak a menu option |
-| Silence (~1.5s) | Recording stops automatically |
-| Single tap | Follow up (multi-turn) / return to menu (single-turn) |
-| Scroll up | Return to main menu from a response |
-| Double-tap | Exit the app |
+| Silence (~2s) | Recording stops automatically |
+| Single tap | Follow up (multi-turn and saved chats) / return to menu (single-turn) / try again after an error |
+| Tap, then press and hold | Open the glasses menu: pick any menu option directly, open your saved chats, or return to the main menu |
+| Swipe down / up | Next / previous page of a reply or saved chat |
+| Double-tap | Exit the app, or go back one level inside Chats |
 
 The app adapts automatically to background noise — it measures ambient sound levels at the start of each recording and sets the silence threshold relative to your environment. It works in quiet rooms and noisy environments like moving cars.
+
+### Saved chats
+
+Pick **Chats** in the glasses menu to browse the chats saved in open-webui, including those started in the browser.
+
+- The list follows open-webui's sidebar: chats that aren't in a folder come first, newest at the top, and sorted chats are inside their folders. **Older chats** and **Pinned** appear when there are any.
+- Swipe to move through the list and tap to open. To go up a level, double-tap or choose **Back** at the bottom of a list.
+- A chat opens on its latest reply. Page numbers count through the whole chat, so `80/85` means there are 79 pages above: swipe up to read them.
+- Pages with a **You asked** line across the top are yours. Pages without it are the model's.
+- Images and attached files appear only as a marker, such as `[Image]`.
+
+**To ask a follow-up**, tap on any page and speak. You don't have to go to the last page first, and the page you're on stays in view while you talk.
+
+- The model gets the whole conversation, whichever page you were on, along with any instructions set on the chat or its folder. It doesn't get attached images or files.
+- The model that wrote the latest reply answers.
+- The question and reply are always saved to the end of that chat in open-webui. The **Save chat** setting only applies to new conversations.
+- Double-tap to cancel and stay on the same page.
+- If something goes wrong, the reason appears at the bottom of the screen: tap to try again without repeating your question. **Not saved** means the reply arrived but isn't in the chat yet, so tap to save it.
+
+No extra settings are needed: the app uses the server address from your **Chats Endpoint**.
 
 ---
 
@@ -256,7 +278,7 @@ Audio → Whisper STT → transcript → chat completion → reply displayed on 
   │                         │
 Single-turn              Multi-turn
 Tap → menu            Tap → follow up
-                    Scroll up → menu
+                    Glasses menu → main menu
 ```
 
 ---
@@ -273,7 +295,19 @@ Your STT endpoint path is wrong. Confirm it is `/api/v1/audio/transcriptions` (n
 The app retries once automatically. If it persists, the audio recording may be too short — hold your thought slightly longer before pausing. The minimum recording length is ~1 second.
 
 **Recording never stops (especially in a car)**
-The silence detector is adaptive but has limits in very loud environments. Increase `SILENCE_MULTIPLIER` in `main.ts` (default `2.5`) or increase `SILENCE_DURATION_CHUNKS` (default `15`) if it is cutting off too early.
+The silence detector is adaptive but has limits in very loud environments. In the app settings, move **Silence sensitivity** towards *Less sensitive*. If it stays unreliable, turn on **Manual stop** and tap when you have finished speaking.
+
+**Recording stops before you finish**
+In the app settings, move **Silence duration** towards *Longer pause*.
+
+**"Not saved" after a reply**
+The reply arrived, but open-webui could not save it. In a multi-turn conversation, just carry on: the next save includes it. Otherwise, tap to try again.
+
+**Chats shows an error, or folders are missing**
+Chats uses the server in your **Chats Endpoint**, so check that address first. If your open-webui limits which endpoints API keys can use, it also needs to allow `/api/v1/chats` and `/api/v1/folders`. Folders are left out of the list if they are switched off in open-webui.
+
+**"Model not found" after a follow-up**
+The model that wrote the chat's latest reply is no longer available in open-webui. Send one message with another model in the browser, then open the chat again on the glasses.
 
 **"Load failed" or network errors in the simulator**
 CORS. The simulator runs in a browser WebView subject to CORS restrictions. Add a Vite dev proxy in `vite.config.ts` pointing to your open-webui host. This is not needed on real hardware.
@@ -287,7 +321,9 @@ Ensure the Even Realities iPhone app has background app refresh enabled in iOS S
 
 ```
 ├── src/
-│   └── main.ts          # App logic — glasses display, audio pipeline, routing
+│   ├── main.ts          # App logic — glasses display, audio pipeline, routing
+│   ├── chats.ts         # Reads saved chats and folders, and saves follow-ups
+│   └── text.ts          # Turns replies into pages that fit the glasses
 ├── index.html           # Settings UI rendered in the Even Realities iPhone app
 ├── app.json             # Even Hub manifest
 ├── vite.config.ts       # Vite config (includes dev CORS proxy)
