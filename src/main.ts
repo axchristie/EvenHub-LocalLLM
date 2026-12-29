@@ -1,4 +1,4 @@
-// Local LLM 0.9.1
+// Local LLM 1.0.0
 import {
   waitForEvenAppBridge,
   TextContainerProperty,
@@ -14,7 +14,7 @@ import {
 } from '@evenrealities/even_hub_sdk'
 import { cleanReply, formatReply, displayText, paginate, questionPages, listLabel } from './text'
 import {
-  serverBase, recentChats, pinnedChats, folderChats, fetchFolders, fetchChat, addToChat, generateUUID,
+  serverBase, recentChats, pinnedChats, folderChats, fetchFolders, fetchChat, addToChat, newTurn, NewChat,
   type ChatServer, type ChatSource, type ChatFolder, type ChatMessage, type SavedChat,
 } from './chats'
 
@@ -96,7 +96,8 @@ let chatServer: ChatServer | null = null                  // where saved chats a
 let state: AppState = 'unconfigured'
 let activeOption: MenuOptionConfig | null = null
 let conversationHistory: Message[] = []
-let savedTurns = 0   // messages already saved, so one conversation isn't saved twice
+let newChat: NewChat | null = null   // where this conversation is saved, if its option saves chats
+let saveFailed = false
 
 // Goes up every time the app moves to a new step. Work that waits on the
 // network remembers the number it started with and stops if it has changed,
@@ -202,8 +203,10 @@ async function rebuildPage(content: string): Promise<boolean> {
       menuObject: buildGlassesMenu(),
     }),
   ))
-  if (!ok) layout = before
-  reportMenu(ok ? 'accepted' : 'rejected')
+  if (!ok) {
+    layout = before
+    console.log('[display] page rejected')
+  }
   return ok
 }
 
@@ -225,22 +228,11 @@ async function rebuildList(rows: string[], pill: string): Promise<boolean> {
   return ok
 }
 
-// Shown on the phone, because the glasses give no sign when a menu is missing.
-let createResult = -1
-function reportMenu(rebuild: string): void {
-  const n = glassesOptions.length
-  const text = n === 0
-    ? 'Glasses menu: no enabled options'
-    : `Glasses menu: ${n} option${n === 1 ? '' : 's'} sent, ${rebuild} (create ${createResult})`
-  console.log(`[menu] ${text}`)
-  ;(window as any).__showMenuStatus?.(text)
-}
-
 // Settings load first, because the menu is declared together with the page.
 const existingCfg = await loadConfig()
 if (existingCfg) applyOptions(existingCfg)
 
-createResult = await bridge.createStartUpPageContainer(
+await bridge.createStartUpPageContainer(
   new CreateStartUpPageContainer({
     containerTotalNum: 2,
     textObject: pageContainers('Loading...'),
@@ -319,6 +311,8 @@ function responseHud(): string {
       ? `${counter}${followUpProblem.pill}   ● Try again   ●● Back`
       : `${counter}● Follow up   ●━ Menu   ●● Back`
   }
+  // With follow-ups, the next save includes this one, so there's nothing to do
+  if (saveFailed) return `${counter}× Not saved   ● ${activeOption?.multiTurn ? 'Follow up' : 'Try again'}   ●━ Menu`
   const tap     = activeOption?.multiTurn ? 'Follow up' : 'Start over'
   return `${counter}● ${tap}   ●━ Menu   ●● Exit`
 }
@@ -355,7 +349,7 @@ function listeningHud(): string {
     : '■ Listening   ●━ Menu'
 }
 
-// Item 3: Processing animation. Fixed-width frames keep "Processing"
+// Processing animation. Fixed-width frames keep "Processing"
 // anchored while only the trailing markers change — no horizontal jitter.
 const PILL_FRAMES = ['▶  ', '▶▶ ', '▶▶▶']
 function startPillAnimation(label = 'Processing'): void {
@@ -375,7 +369,7 @@ function stopPillAnimation(): void {
   }
 }
 
-// Item 2: Friendly error mapping. Raw error still goes to console;
+// Friendly error mapping. Raw error still goes to console;
 // the user sees something actionable.
 function friendlyError(err: unknown): { content: string; pill: string } {
   const msg = err instanceof Error ? err.message : String(err)
@@ -415,6 +409,12 @@ function friendlyError(err: unknown): { content: string; pill: string } {
     return {
       content: "The model didn't respond.\nIt may be loading —\ntry again.",
       pill: '× No response',
+    }
+  }
+  if (/empty reply/i.test(msg)) {
+    return {
+      content: 'The model sent an empty reply.',
+      pill: '× Empty reply',
     }
   }
   if (/Parse error/i.test(msg)) {
@@ -476,24 +476,12 @@ function buildGlassesMenu(): MenuContainerProperty | undefined {
 }
 
 async function onGlassesMenuItem(itemID: number): Promise<void> {
-  console.log(`[menu] glasses menu item ${itemID}`)
-  if (itemID === MENU_ID_MAIN) {
-    saveConversation()
-    await startMenuListening()
-    return
-  }
-  if (itemID === MENU_ID_CHATS) {
-    saveConversation()
-    await startChats()
-    return
-  }
+  if (itemID === MENU_ID_MAIN)  { await startMenuListening(); return }
+  if (itemID === MENU_ID_CHATS) { await startChats(); return }
   const option = glassesOptions[itemID - 1]
   if (!option) return
   // Picking an option always starts a fresh conversation, from any screen.
-  saveConversation()
-  activeOption = option
-  conversationHistory = []
-  savedTurns = 0
+  startConversation(option)
   await startQueryListening()
 }
 
@@ -534,69 +522,60 @@ async function startApp(config: AppConfig): Promise<void> {
   runId++   // drop anything still in progress under the old settings
   if (isListening()) await bridge.audioControl(false)
   stopPillAnimation()
-  saveConversation()
+  saveUnsaved()
   applyOptions(newCfg)
   // Rebuild the page so the glasses menu matches the new settings.
   await rebuildPage('Local LLM')
   await startApp(newCfg)
 }
 
-// Item 1: Connection test. Runs against the SAVED config (cfg), routed
-// through the same logic the glasses experience uses. Called from the
-// settings page after the user saves. Returns a human-readable result.
-;(window as any).__testConnection = async (): Promise<string> => {
-  if (!cfg) {
-    return '✗ No saved settings. Tap Save & Start first.'
-  }
+// Connection test. Checks the settings as typed, so it works before the first save.
+;(window as any).__testConnection = async (typed: AppConfig): Promise<string> => {
+  const auth = { 'Authorization': `Bearer ${typed.apiKey}` }
 
-  const results: string[] = []
-
-  // Check 1: Chat endpoint + API key + router model
-  try {
-    const res = await fetch(cfg.chatEndpoint, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${cfg.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: cfg.routerModel,
-        messages: [{ role: 'user', content: 'test' }],
-      }),
-    })
-    if (res.ok) {
-      results.push('✓ Chat endpoint OK')
-    } else if (res.status === 401 || res.status === 403) {
-      results.push(`✗ Chat: auth failed (${res.status}) — check API key`)
-    } else if (res.status === 404) {
-      results.push('✗ Chat: endpoint not found (404) — check URL')
-    } else {
-      results.push(`✗ Chat: error ${res.status}`)
+  // Returns what is wrong, or null if the check passed.
+  async function problem(
+    url: string, init: RequestInit, judge: (res: Response) => string | null | Promise<string | null>,
+  ): Promise<string | null> {
+    if (!/^https?:\/\/./i.test(url)) return 'enter an address that starts with https://'
+    try {
+      const res = await fetch(url, init)
+      if (res.status === 401) return 'not accepted (401). Check the API key'
+      if (res.status === 403) return 'access denied (403). Check the API key and its permissions'
+      if (res.status === 404 || res.status === 405) return `wrong address (${res.status}). Check the URL`
+      if (res.status >= 500) return `server error (${res.status})`
+      return await judge(res)
+    } catch (e) {
+      return `can't reach the server (${e instanceof Error ? e.message : 'network error'})`
     }
-  } catch (e) {
-    results.push(`✗ Chat: can't reach server — ${e instanceof Error ? e.message : 'network error'}`)
   }
 
-  // Check 2: STT endpoint. An empty POST returning 400 (no file) means
-  // auth and routing worked — that's a PASS. A 401/403 is a real failure.
-  try {
-    const res = await fetch(cfg.sttEndpoint, {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${cfg.apiKey}` },
-      body: new FormData(),
-    })
-    if (res.status === 401 || res.status === 403) {
-      results.push(`✗ STT: auth failed (${res.status}) — check API key / endpoint`)
-    } else if (res.status === 404) {
-      results.push('✗ STT: endpoint not found (404) — check URL')
-    } else {
-      // 400 (no file), 422, or 200 all mean auth + routing succeeded
-      results.push('✓ STT endpoint OK')
-    }
-  } catch (e) {
-    results.push(`✗ STT: can't reach server — ${e instanceof Error ? e.message : 'network error'}`)
-  }
+  // A mistyped address can bring back open-webui's web page instead of data
+  const wrongPage = 'wrong address (got a web page). Check the URL'
+  const json = (res: Response) => res.json().catch(() => null)
 
+  const chat = () => problem(typed.chatEndpoint, {
+    method: 'POST',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: typed.routerModel, messages: [{ role: 'user', content: 'test' }] }),
+  }, async res => {
+    if (res.ok) return (await res.text()).trimStart().startsWith('<') ? wrongPage : null
+    const detail = String((await json(res))?.detail ?? '')
+    return /model not found/i.test(detail) ? 'router model not found. Check its name' : `error ${res.status}`
+  })
+
+  // Sent without a recording, so 400 or 422 means the address and key are right
+  const speech = () => problem(typed.sttEndpoint, { method: 'POST', headers: auth, body: new FormData() }, () => null)
+
+  const base  = serverBase(typed.chatsEndpoint, typed.chatEndpoint)
+  const chats = () => problem(base ? `${base}/api/v1/chats/list?page=1` : '', { headers: auth }, async res =>
+    !res.ok ? `error ${res.status}` : Array.isArray(await json(res)) ? null : wrongPage)
+
+  const checks: [string, () => Promise<string | null>][] = [['Chat', chat], ['Speech', speech], ['Saved chats', chats]]
+  const results = await Promise.all(checks.map(async ([name, check]) => {
+    const wrong = await check()
+    return wrong ? `✗ ${name}: ${wrong}` : `✓ ${name}: OK`
+  }))
   return results.join('\n')
 }
 
@@ -619,9 +598,7 @@ async function startMenuListening(): Promise<void> {
   const run = ++runId
   stopPillAnimation()
   resetSession()
-  activeOption = null
-  conversationHistory = []
-  savedTurns = 0
+  startConversation(null)
   state = 'menu_listening'
   await setContent('Local LLM')
   if (run !== runId) return
@@ -675,7 +652,6 @@ async function chatCompletion(history: Message[], model: string, extra: object =
     throw new Error(`Chat ${res.status} ${res.statusText}${noModel ? ' (model not found)' : ''}`)
   }
   const text = await res.text()
-  console.log(`[chat] raw response length: ${text.length}`)
 
   // Streaming (SSE) response
   if (text.trimStart().startsWith('data:')) {
@@ -692,7 +668,6 @@ async function chatCompletion(history: Message[], model: string, extra: object =
     }
     // Reasoning is only shown if the model sent nothing else
     const parsed = answer.trim() ? answer : thinking
-    console.log(`[chat] parsed streamed reply length: ${parsed.length}`)
     return parsed
   }
 
@@ -703,59 +678,40 @@ async function chatCompletion(history: Message[], model: string, extra: object =
     const content = choice?.message?.content
                  || choice?.message?.reasoning_content
                  || ''
-    console.log(`[chat] parsed non-stream reply length: ${content.length}`)
     return content
   } catch {
     throw new Error('Parse error')
   }
 }
 
-async function saveChat(history: Message[], model: string): Promise<void> {
-  const timestamp = Math.floor(Date.now() / 1000)
-  const ids = history.map(() => generateUUID())
-  const messages: Record<string, object> = {}
-  history.forEach((msg, i) => {
-    messages[ids[i]] = {
-      id:          ids[i],
-      role:        msg.role,
-      content:     msg.content,
-      timestamp:   timestamp + i,
-      parentId:    i === 0 ? null : ids[i - 1],
-      childrenIds: i < history.length - 1 ? [ids[i + 1]] : [],
-      ...(msg.role === 'assistant'
-        ? { model, modelIdx: 0, done: true }
-        : { models: [model] }),
-    }
-  })
-  const res = await fetch(cfg!.chatsEndpoint, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${cfg!.apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      chat: {
-        title:   history[0]?.content.slice(0, 60) ?? 'G2 Chat',
-        models:  [model],
-        history: { currentId: ids[ids.length - 1], messages },
-        messages: history,
-      },
-    }),
-  })
-  if (!res.ok) throw new Error(`Save ${res.status} ${res.statusText}`)
-  console.log('chat saved, turns:', history.length / 2)
+// Ends the current conversation, if there is one, and starts a new one.
+function startConversation(option: MenuOptionConfig | null): void {
+  saveUnsaved()
+  activeOption = option
+  conversationHistory = []
+  newChat    = option?.saveChat ? new NewChat(chatServer, option.model) : null
+  saveFailed = false
 }
 
-// Saves the current conversation in the background if its option asks for it.
-// A failed save is logged and never blocks the glasses.
-function saveConversation(): void {
-  if (!activeOption?.saveChat) return
-  // Only complete question + answer pairs
-  const complete = conversationHistory.slice(0, conversationHistory.length - conversationHistory.length % 2)
-  if (complete.length === 0 || complete.length === savedTurns) return
-  savedTurns = complete.length
-  saveChat(complete, activeOption.model)
-    .catch(err => console.log('[save] failed:', err))
+// One last try for replies that couldn't be saved. Usually there are none.
+function saveUnsaved(): void {
+  newChat?.save().catch(err => console.log('[save] failed:', String(err)))
+}
+
+async function saveNewChat(): Promise<void> {
+  const chat = newChat
+  if (!chat) return
+  let failed = false
+  await chat.save().catch(err => {
+    failed = true
+    console.log('[save] failed:', String(err))
+  })
+  if (chat !== newChat) return
+  const changed = failed !== saveFailed || pillAnimationTimer !== null
+  saveFailed = failed
+  if (!changed || state !== 'response' || pages.length === 0) return
+  stopPillAnimation()
+  await setHud(responseHud())
 }
 
 async function processMenuAudio(): Promise<void> {
@@ -769,14 +725,12 @@ async function processMenuAudio(): Promise<void> {
     const wav        = buildWav(pcmChunks)
     const transcript = await transcribeAudio(wav)
     if (run !== runId) return
-    console.log(`[menu] transcript: "${transcript}"`)
     if (!transcript.trim()) { await startMenuListening(); return }
     const routerReply = await chatCompletion(
       [{ role: 'user', content: transcript }], cfg!.routerModel,
     )
     if (run !== runId) return
     const key    = cleanReply(routerReply).toUpperCase()
-    console.log(`[menu] router key: "${key}"`)
     const option = menuOptions[key]
     if (!option) {
       stopPillAnimation()
@@ -787,9 +741,7 @@ async function processMenuAudio(): Promise<void> {
       await startMenuListening()
       return
     }
-    activeOption = option
-    conversationHistory = []
-    savedTurns = 0
+    startConversation(option)
     await startQueryListening()
   } catch (err) {
     if (run !== runId) return
@@ -814,24 +766,22 @@ async function processQueryAudio(): Promise<void> {
     const wav        = buildWav(pcmChunks)
     const transcript = await transcribeAudio(wav)
     if (run !== runId) return
-    console.log(`[query] transcript: "${transcript}"`)
     if (!transcript.trim()) { await startQueryListening(); return }
 
     conversationHistory.push({ role: 'user', content: transcript })
     const reply = cleanReply(await chatCompletion(conversationHistory, activeOption!.model))
     if (run !== runId) return
 
-    // Never leave the old text on screen when a reply comes back empty
-    const safeReply = reply ||
-      'No readable response.\nThe model may have returned\nan empty or unsupported reply.\nTap to try again.'
+    if (!reply) throw new Error('Empty reply')
 
-    conversationHistory.push({ role: 'assistant', content: safeReply })
-
+    conversationHistory.push({ role: 'assistant', content: reply })
     stopPillAnimation()
     state = 'response'
-
-    await showReply(safeReply)
-    if (!activeOption!.multiTurn && reply) saveConversation()
+    if (newChat) {
+      newChat.add(transcript, reply)
+      void saveNewChat()   // the reply is shown right away; saving can catch up
+    }
+    await showReply(reply)
   } catch (err) {
     if (run !== runId) return
     stopPillAnimation()
@@ -839,7 +789,7 @@ async function processQueryAudio(): Promise<void> {
     // Drop the unanswered question so a follow-up doesn't send it again
     if (conversationHistory.at(-1)?.role === 'user') conversationHistory.pop()
     const fe = friendlyError(err)
-    pages = []
+    pages = []   // no reply on screen, so a tap asks again
     await setContent(fe.content + '\n\n(Tap to try again)')
     await setHud(fe.pill)
   }
@@ -869,9 +819,7 @@ async function startChats(): Promise<void> {
   const run = ++runId
   stopPillAnimation()
   resetSession()
-  activeOption = null
-  conversationHistory = []
-  savedTurns  = 0
+  startConversation(null)
   chatViews   = []
   chatFolders = []
   followUpProblem = null
@@ -1113,7 +1061,6 @@ async function transcribeFollowUp(wav: Blob): Promise<void> {
   await followUpStep(() => transcribeFollowUp(wav), async isCurrent => {
     const question = (await transcribeAudio(wav)).trim()
     if (!isCurrent()) return
-    console.log(`[followup] transcript: "${question}"`)
     if (question) await askFollowUp(question)
     else await startFollowUp()
   })
@@ -1135,18 +1082,17 @@ async function askFollowUp(question: string): Promise<void> {
     if (!isCurrent()) return
     if (!answer) throw new Error('Empty reply')
 
-    const asked   = { id: generateUUID(), text: question }
-    const replied = { id: generateUUID(), text: answer }
+    const turn = newTurn(question, answer)
     const updated: SavedChat = {
       ...chat,
-      lastId: replied.id,
+      lastId: turn.reply.id,
       messages: [
         ...chat.messages,
         { role: 'user',      text: question, forModel: question },
         { role: 'assistant', text: answer,   forModel: answer },
       ],
     }
-    await saveFollowUp(updated, () => addToChat(server, chat, asked, replied, chat.model!))
+    await saveFollowUp(updated, () => addToChat(server, chat, [turn], chat.model!))
   })
 }
 
@@ -1155,7 +1101,6 @@ async function saveFollowUp(updated: SavedChat, save: () => Promise<void>): Prom
   const run = runId
   try {
     await save()
-    console.log('[followup] saved')
     if (run === runId) await showChat(updated)
   } catch (err) {
     console.log('[followup] save failed:', String(err))
@@ -1205,7 +1150,6 @@ function followUpError(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err)
   if (/model not found/i.test(msg))     { console.log('[error]', msg); return '× Model not found' }
   if (/\bChats 40[14]\b/.test(msg))     { console.log('[error]', msg); return '× Chat not found' }
-  if (/empty reply/i.test(msg))         { console.log('[error]', msg); return '× Empty reply' }
   return friendlyError(err).pill
 }
 
@@ -1238,7 +1182,6 @@ async function onAudio(audioPcm: Uint8Array): Promise<void> {
     ambientRmsCountTemp++
     if (ambientRmsCountTemp >= (cfg?.calibrationChunks ?? DEFAULT_CALIBRATION_CHUNKS)) {
       ambientRmsBaseline = ambientRmsSumTemp / ambientRmsCountTemp
-      console.log(`[audio] baseline: ${ambientRmsBaseline.toFixed(0)}`)
     }
     return
   }
@@ -1250,7 +1193,6 @@ async function onAudio(audioPcm: Uint8Array): Promise<void> {
     silentChunkCount = 0
     if (!speechDetected && speechChunkCount >= (cfg?.minSpeechChunks ?? DEFAULT_MIN_SPEECH_CHUNKS)) {
       speechDetected = true
-      console.log('[audio] speech confirmed')
     }
     return
   }
@@ -1259,7 +1201,6 @@ async function onAudio(audioPcm: Uint8Array): Promise<void> {
   if (!speechDetected) return
   silentChunkCount++
   if (silentChunkCount >= (cfg?.silenceDuration ?? DEFAULT_SILENCE_DURATION)) {
-    console.log('[audio] end of speech detected')
     await finishRecording()
   }
 }
@@ -1301,7 +1242,7 @@ const unsubscribe = bridge.onEvenHubEvent(async event => {
   // on until a real exit.
   if ([sysType, textType, listType].includes(OsEventTypeList.DOUBLE_CLICK_EVENT)) {
     if (inChats()) { await chatsBack(); return }
-    saveConversation()
+    saveUnsaved()
     await bridge.shutDownPageContainer(1)
     return
   }
@@ -1309,7 +1250,7 @@ const unsubscribe = bridge.onEvenHubEvent(async event => {
   if (sysType === OsEventTypeList.SYSTEM_EXIT_EVENT || sysType === OsEventTypeList.ABNORMAL_EXIT_EVENT) {
     runId++
     stopPillAnimation()
-    saveConversation()
+    saveUnsaved()
     await bridge.audioControl(false)
     unsubscribe()
     return
@@ -1355,7 +1296,8 @@ const unsubscribe = bridge.onEvenHubEvent(async event => {
   }
 
   if (state === 'response') {
-    if (activeOption?.multiTurn) await startQueryListening()
+    if (activeOption?.multiTurn || pages.length === 0) await startQueryListening()
+    else if (saveFailed) { startPillAnimation('Saving'); await saveNewChat() }
     else await startMenuListening()
   }
 })

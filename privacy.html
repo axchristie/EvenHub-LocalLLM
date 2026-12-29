@@ -18,7 +18,7 @@
 <body>
 
 <h1>Local LLM — Privacy Policy</h1>
-<p class="meta">Last updated: May 2026</p>
+<p class="meta">Last updated: December 2026</p>
 
 <p>Local LLM is an Even Hub app for the Even Realities G2 smart glasses. This policy explains what data the app accesses, where it goes, and what the developer does with it.</p>
 
@@ -41,7 +41,9 @@
 <p>The app stores user-configured settings (API endpoints, API key, model names, and menu option configuration) in local storage on the user's device via the Even Hub SDK. This data never leaves the device except as part of the network requests described above.</p>
 
 <h2>Chat history</h2>
-<p>If the user enables the "Save chat" option for a menu option, conversation transcripts and model replies are saved to the user's own open-webui instance. This data is stored on the user's own server and is subject to the user's own data practices. The developer has no access to this data.</p>
+<p>If the user turns on "Save chat" for a menu option, the app saves the user's questions and the model's replies to the user's own open-webui instance after each reply. If "Save chat" is off, the app does not save the conversation.</p>
+<p>If the user opens "Chats" on the glasses, the app reads the user's chat list, folders and any chat the user opens from their open-webui instance and shows them on the glasses. If the user asks a follow-up in one of these chats, the app sends that conversation to the model and saves the new question and reply to the same chat. The app does not delete chats or change earlier messages.</p>
+<p>The app does not keep chats on the phone or glasses after it closes. Saved chats are stored on the user's own server and are subject to the user's own data practices. The developer has no access to this data.</p>
 
 <h2>Children's privacy</h2>
 <p>Local LLM is not directed at children under the age of 13 and does not knowingly collect any information from children.</p>

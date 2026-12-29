@@ -76,7 +76,7 @@
     .option-header { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
     .option-title { font-size: 14px; font-weight: 600; color: #bbb; }
 
-    /* Bug fix 3: Sticky save bar — always visible above the keyboard */
+    /* Sticky save bar — always visible above the keyboard */
     #save-bar {
       position: fixed;
       bottom: 0;
@@ -159,7 +159,7 @@
            inputmode="url" autocorrect="off" autocapitalize="none" />
   </div>
   <div class="field">
-    <label>Chats Endpoint (for saving history)</label>
+    <label>Chats Endpoint (for saved chats)</label>
     <input type="text" id="chats_endpoint"
            placeholder="https://your-openwebui.example.com/api/v1/chats/new"
            inputmode="url" autocorrect="off" autocapitalize="none" />
@@ -255,12 +255,11 @@
 <div id="running-panel">
   <h1>Local LLM</h1>
   <p>App is running on your glasses.<br/>Speak a menu option, or tap then press and hold to pick one from the menu.</p>
-  <p id="menu-status"></p>
   <span class="edit-link" onclick="showSettings()">⚙ Edit Settings</span>
 </div>
 
 <script>
-  // Bug fix 3: Scroll focused input into view above the iOS keyboard.
+  // Scroll focused input into view above the iOS keyboard.
   // Listening on the focusin event (fires for any input/textarea gaining
   // focus) is more reliable than visualViewport resize alone. The delay
   // lets the keyboard finish animating before we scroll.
@@ -457,9 +456,9 @@
     btn.disabled = true
     btn.textContent = 'Testing\u2026'
     result.style.color = '#aaa'
-    result.textContent = 'Running checks against saved settings\u2026'
+    result.textContent = 'Checking the settings above\u2026'
     try {
-      const output = await window.__testConnection()
+      const output = await window.__testConnection(getFormValues())
       // Color green if all checks passed, amber/red otherwise
       result.style.color = output.includes('\u2717') ? '#e0a04a' : '#5fb85f'
       result.textContent = output
@@ -472,9 +471,6 @@
     }
   }
 
-  window.__showMenuStatus = (text) => {
-    document.getElementById('menu-status').textContent = text
-  }
   window.__populateForm = populateForm
   window.__showSettings = showSettings
   window.__showRunning  = showRunning

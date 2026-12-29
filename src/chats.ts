@@ -1,5 +1,5 @@
-// Reads saved chats and folders from open-webui, and adds follow-ups to a chat.
-// addToChat() is the only function here that changes anything on the server.
+// Reads saved chats and folders from open-webui, and saves conversations to it.
+// Only createChat() and addToChat() change anything on the server.
 import { cleanReply } from './text'
 
 const REQUEST_TIMEOUT_MS = 20_000
@@ -20,6 +20,13 @@ export interface SavedChat {
   model:        string | null   // the model that wrote the latest reply
   instructions: string          // the chat's own system prompt
   folderId:     string | null
+}
+
+// One question and its reply. The IDs are made here, not by the server, so a save
+// that is tried again after a lost connection can't add the same messages twice.
+export interface ChatTurn {
+  question: { id: string; text: string }
+  reply:    { id: string; text: string }
 }
 
 // The server address, taken from the endpoints already in the settings.
@@ -137,11 +144,16 @@ export async function fetchChat(server: ChatServer, id: string): Promise<SavedCh
   }
 }
 
-// Adds a question and its reply to the end of a chat. The caller picks both IDs,
-// so that trying again after a lost connection can't add them twice.
+export function newTurn(question: string, reply: string): ChatTurn {
+  return {
+    question: { id: generateUUID(), text: question },
+    reply:    { id: generateUUID(), text: reply },
+  }
+}
+
+// Adds turns to the end of a chat, leaving out any that are already in it.
 export async function addToChat(
-  server: ChatServer, chat: SavedChat,
-  question: { id: string; text: string }, reply: { id: string; text: string }, model: string,
+  server: ChatServer, chat: { id: string; lastId: string | null }, turns: ChatTurn[], model: string,
 ): Promise<void> {
   // Start from the chat as it is now: older versions of open-webui replace the
   // whole history with what we send, so nothing may be missing from it.
@@ -149,25 +161,10 @@ export async function addToChat(
   if (!item?.chat) throw new Error('Chats parse error')
   const history  = historyOf(item.chat)
   const messages = history.messages
-  const parentId = chat.lastId && messages[chat.lastId] ? chat.lastId : visibleThread(history).at(-1)?.id ?? null
-  const now      = Math.floor(Date.now() / 1000)
-
-  const added = [
-    {
-      id: question.id, parentId, childrenIds: [reply.id],
-      role: 'user', content: question.text, timestamp: now, models: [model],
-    },
-    {
-      id: reply.id, parentId: question.id, childrenIds: [],
-      role: 'assistant', content: reply.text, timestamp: now, model, modelIdx: 0, done: true,
-    },
-  ]
-  if (parentId) {
-    const children = messages[parentId].childrenIds ?? []
-    if (!children.includes(question.id)) messages[parentId].childrenIds = [...children, question.id]
-  }
-  for (const message of added) messages[message.id] = message
-  history.currentId = reply.id
+  const missing  = turns.filter(turn => !messages[turn.reply.id])
+  if (missing.length === 0) return
+  if (chat.lastId && messages[chat.lastId]) history.currentId = chat.lastId
+  appendTurns(history, missing, model)
 
   const saved = await request(server, chatPath(chat.id), {
     chat: {
@@ -176,7 +173,92 @@ export async function addToChat(
       ...(Array.isArray(item.chat.messages) ? { messages: visibleThread(history) } : {}),
     },
   })
-  if (!saved?.chat?.history?.messages?.[reply.id]) throw new Error('Chats save failed')
+  if (!isSaved(saved, missing)) throw new Error('Chats save failed')
+}
+
+async function createChat(server: ChatServer, turns: ChatTurn[], model: string): Promise<string> {
+  const history: ChatHistory = { messages: {}, currentId: null }
+  appendTurns(history, turns, model)
+  const saved = await request(server, '/chats/new', {
+    chat: {
+      title:    turns[0].question.text.slice(0, 60),
+      models:   [model],
+      history,
+      messages: visibleThread(history),
+    },
+  })
+  if (!saved?.id || !isSaved(saved, turns)) throw new Error('Chats save failed')
+  return saved.id
+}
+
+const isSaved = (item: any, turns: ChatTurn[]): boolean =>
+  turns.every(turn => item?.chat?.history?.messages?.[turn.reply.id])
+
+function appendTurns(history: ChatHistory, turns: ChatTurn[], model: string): void {
+  const timestamp = Math.floor(Date.now() / 1000)
+  for (const { question, reply } of turns) {
+    const parent = visibleThread(history).at(-1)
+    if (parent) parent.childrenIds = [...(parent.childrenIds ?? []), question.id]
+    history.messages[question.id] = {
+      id: question.id, parentId: parent?.id ?? null, childrenIds: [reply.id],
+      role: 'user', content: question.text, timestamp, models: [model],
+    }
+    history.messages[reply.id] = {
+      id: reply.id, parentId: question.id, childrenIds: [],
+      role: 'assistant', content: reply.text, timestamp, model, modelIdx: 0, done: true,
+    }
+    history.currentId = reply.id
+  }
+}
+
+// A conversation started on the glasses, kept in one chat as it grows. Turns that
+// couldn't be saved are kept, and go along with the next save.
+export class NewChat {
+  private turns: ChatTurn[] = []
+  private savedTurns = 0
+  private id: string | null = null
+  private triedToCreate = false
+  private lastSave: Promise<void> = Promise.resolve()
+
+  constructor(private server: ChatServer | null, private model: string) {}
+
+  add(question: string, reply: string): void {
+    this.turns.push(newTurn(question, reply))
+  }
+
+  // Saves whatever isn't saved yet, after any save that is still running.
+  save(): Promise<void> {
+    this.lastSave = this.lastSave.catch(() => {}).then(() => this.saveRest())
+    return this.lastSave
+  }
+
+  private async saveRest(): Promise<void> {
+    const count = this.turns.length
+    if (count === this.savedTurns) return
+    if (!this.server) throw new Error('Chats address missing')
+
+    // An earlier try may have created the chat without us hearing back
+    if (!this.id && this.triedToCreate) this.id = await this.findChat(this.server)
+    if (this.id) {
+      const lastId = this.turns[this.savedTurns - 1]?.reply.id ?? null
+      await addToChat(this.server, { id: this.id, lastId }, this.turns.slice(this.savedTurns, count), this.model)
+    } else {
+      this.triedToCreate = true
+      this.id = await createChat(this.server, this.turns.slice(0, count), this.model)
+    }
+    this.savedTurns = count
+  }
+
+  private async findChat(server: ChatServer): Promise<string | null> {
+    const recent = recentChats(server)
+    await recent.load(1)
+    const title = this.turns[0].question.text.slice(0, 60)
+    for (const chat of recent.chats.filter(c => c.title === title).slice(0, 3)) {
+      const item = await request(server, chatPath(chat.id))
+      if (item?.chat?.history?.messages?.[this.turns[0].question.id]) return chat.id
+    }
+    return null
+  }
 }
 
 interface ChatHistory { messages: Record<string, any>; currentId: string | null }
